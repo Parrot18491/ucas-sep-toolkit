@@ -1,0 +1,35 @@
+"""全局配置与路径常量（不保存任何明文账号密码）。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+APP_NAME = "SEP 工具箱"
+APP_EN_NAME = "SEP TOOLKIT"
+APP_SUBTITLE = "UCAS 实用效率工具包"
+APP_VERSION = "0.1.0"
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+DATA_DIR = BASE_DIR / "data"
+BROWSER_PROFILE_DIR = DATA_DIR / "edge_profile"
+COOKIES_SNAPSHOT_PATH = DATA_DIR / "cookies_snapshot.json"
+SETTINGS_PATH = DATA_DIR / "settings.json"
+DEFAULT_EXPORT_DIR = DATA_DIR / "exports"
+
+# 确保运行目录存在
+for _dir in (DATA_DIR, BROWSER_PROFILE_DIR, DEFAULT_EXPORT_DIR):
+    _dir.mkdir(parents=True, exist_ok=True)
+
+# UCAS SEP 及相关子系统入口
+SEP_HOME_URL = "https://sep.ucas.ac.cn/"
+SEP_CARD_URL = "https://sep.ucas.ac.cn/sepCard/card"
+SEP_BULLETIN_API = "https://sep.ucas.ac.cn/sepCardData/data/sep_bulletin"
+SEP_TRANSCRIPT_CARD_API = "https://sep.ucas.ac.cn/sepCardData/data/card_transcript"
+
+SEP_JWXK_SSO_URL = "https://sep.ucas.ac.cn/portal/site/524/2412"
+SEP_MOOC_SSO_URL = "https://sep.ucas.ac.cn/portal/site/441/2142"
+
+JWXK_HOME_URL = "https://jwxk.ucas.ac.cn/"
+MOOC_PORTAL_URL = "https://mooc.ucas.edu.cn/portal"
+BKKCPJ_BASE_URL = "https://bkkcpj.ucas.ac.cn/"
+BKKCPJ_LIST_URL = "https://bkkcpj.ucas.ac.cn/#/myCoursePoll/page"

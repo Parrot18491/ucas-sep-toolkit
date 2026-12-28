@@ -1,0 +1,5 @@
+"""UCAS SEP 实用工具包主包。"""
+
+from .config import APP_NAME, APP_VERSION
+
+__all__ = ["APP_NAME", "APP_VERSION"]
