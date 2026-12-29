@@ -40,7 +40,9 @@ ucas-sep-toolkit/
 │   │   ├── session.py           # Playwright + Edge 会话与 SEP 三站 SSO 客户端
 │   │   ├── runner.py            # 后台单并发任务执行器与事件队列
 │   │   ├── eval_rules.py        # 本科期末评教智能规则引擎
-│   │   └── course_eval_driver.py# 本科期末评教 (bkkcpj) Playwright 驱动
+│   │   ├── course_eval_driver.py# 本科期末评教 (bkkcpj) Playwright 驱动
+│   │   ├── lecture_models.py    # 讲座数据模型、专题/关键词筛选与 ICS 导出
+│   │   └── lecture_driver.py    # 教务系统讲座拉取与温和单次预约驱动
 │   ├── ui/
 │   │   ├── widgets.py           # 卡片、扁平按钮、状态胶囊、滚动容器、日志抽屉
 │   │   └── main_window.py       # 主窗口框架
@@ -49,6 +51,7 @@ ucas-sep-toolkit/
 │       ├── registry.py          # 工具注册表
 │       ├── overview.py          # 工作台概览页
 │       ├── course_eval.py       # 实用工具：本科期末评教一键自动填充
+│       ├── lecture_assistant.py # 实用工具：讲座专题筛选、单次预约与到点自动预约
 │       ├── portal_launcher.py   # 基础工具：三站 SSO 诊断与免密快开
 │       └── settings_view.py     # 偏好设置页
 └── tests/

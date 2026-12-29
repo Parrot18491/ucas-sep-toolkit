@@ -14,6 +14,17 @@ from app.core.eval_rules import (
     decide_radio_answer,
     decide_text_answer,
 )
+from app.core.lecture_models import (
+    LectureFilter,
+    LectureItem,
+    LectureStateStore,
+    ScheduledReservation,
+    build_lecture_ics,
+    collect_topics,
+    extract_lecture_id,
+    filter_lectures,
+    parse_action_cell,
+)
 from app.core.runner import TaskEvent, TaskHandle, TaskRunner
 from app.core.session import _sanitize_cookies_for_restore, is_sep_authenticated_url
 from app.storage import SettingsStore
@@ -159,9 +170,10 @@ class FrameworkCoreTests(unittest.TestCase):
         ids = [t.tool_id for t in reg.list_all()]
         self.assertIn("overview", ids)
         self.assertIn("course_eval", ids)
+        self.assertIn("lecture_assistant", ids)
         self.assertIn("portal_launcher", ids)
         self.assertIn("settings", ids)
-        self.assertEqual(len(reg.list_by_category("sep_tools")), 2)
+        self.assertEqual(len(reg.list_by_category("sep_tools")), 3)
 
     def test_task_runner_lifecycle_and_cancellation(self) -> None:
         runner = TaskRunner()
@@ -228,7 +240,14 @@ class FrameworkCoreTests(unittest.TestCase):
             try:
                 app.root.withdraw()
                 app.root.update_idletasks()
-                for tid in ("overview", "course_eval", "portal_launcher", "settings", "course_eval"):
+                for tid in (
+                    "overview",
+                    "course_eval",
+                    "lecture_assistant",
+                    "portal_launcher",
+                    "settings",
+                    "lecture_assistant",
+                ):
                     app.select_tool(tid)
                     app.root.update_idletasks()
                 for theme_key in THEME_ORDER:
@@ -248,6 +267,169 @@ class FrameworkCoreTests(unittest.TestCase):
                 app.root.update_idletasks()
             finally:
                 app.root.destroy()
+
+
+class LectureModelsTests(unittest.TestCase):
+    def test_parse_action_cell_all_jwxk_statuses(self) -> None:
+        k1, t1, s1, e1 = parse_action_cell("查看详情 报名", has_sign_link=True)
+        self.assertEqual((k1, t1, s1, e1), ("open", "可报名", "", ""))
+
+        k2, t2, s2, e2 = parse_action_cell(
+            "查看详情 预约时间：2026-12-31 00:00~2027-01-29 23:00",
+            has_sign_link=False,
+        )
+        self.assertEqual(k2, "upcoming")
+        self.assertIn("12-31 00:00", t2)
+        self.assertEqual(s2, "2026-12-31 00:00")
+        self.assertEqual(e2, "2027-01-29 23:00")
+
+        k3, t3, _, _ = parse_action_cell("查看详情 此讲座无需报名 预约已结束", has_sign_link=False)
+        self.assertEqual(k3, "closed")
+        self.assertIn("已结束", t3)
+
+        k4, t4, _, _ = parse_action_cell("查看详情 此讲座无需报名", has_sign_link=False)
+        self.assertEqual((k4, t4), ("exempt", "无需报名"))
+
+        self.assertEqual(extract_lecture_id("/subject/7288/humanityView"), "7288")
+        self.assertEqual(extract_lecture_id("/subject/8829/view"), "8829")
+
+    def test_topic_collection_and_multi_filter(self) -> None:
+        items = [
+            LectureItem(
+                lecture_id="7288",
+                category="humanities",
+                topic="明德讲堂",
+                title="少年牛顿的知识世界",
+                hours="2",
+                location="主会场：雁栖湖 - 教一楼101",
+                lecture_time="2026-12-31 15:30-17:30",
+                audience="全校学生",
+                speaker="张三",
+                department="人文学院",
+                status_kind="open",
+                status_text="可报名",
+            ),
+            LectureItem(
+                lecture_id="8829",
+                category="frontier",
+                topic="科学前沿进展名家系列讲座Ⅲ",
+                title="量子计算前沿进展",
+                hours="2",
+                location="主会场：玉泉路 - 礼堂",
+                lecture_time="2026-12-30 14:00-16:00",
+                audience="本科生",
+                speaker="李四",
+                department="玉泉书院",
+                status_kind="upcoming",
+                status_text="待开放 12-29 12:00",
+                reserve_start="2026-12-29 12:00",
+            ),
+            LectureItem(
+                lecture_id="9307",
+                category="frontier",
+                topic="强磁场：超导磁体技术前沿及应用",
+                title="高温超导电机现状",
+                hours="2",
+                location="主会场：雁栖湖 - 教一楼215",
+                lecture_time="2026-12-28 18:30-20:05",
+                audience="全校研究生",
+                speaker="王磊",
+                department="电子学院",
+                status_kind="closed",
+                status_text="预约已结束",
+            ),
+        ]
+
+        self.assertEqual(
+            collect_topics(items, "frontier"),
+            ["科学前沿进展名家系列讲座Ⅲ", "强磁场：超导磁体技术前沿及应用"],
+        )
+
+        # 默认隐藏已结束 + 按本科生筛选
+        res = filter_lectures(items, LectureFilter(audience="本科生", hide_closed=True))
+        self.assertEqual([x.lecture_id for x in res], ["7288", "8829"])
+
+        # 按专题 + 关键词 + 校区精准过滤
+        res2 = filter_lectures(
+            items,
+            LectureFilter(
+                topic="科学前沿进展名家系列讲座Ⅲ",
+                keywords="量子, 物理",
+                campus="玉泉路",
+                only_reservable=True,
+            ),
+        )
+        self.assertEqual([x.lecture_id for x in res2], ["8829"])
+
+        # 排除词生效
+        res3 = filter_lectures(items, LectureFilter(exclude_keywords="牛顿", hide_closed=True))
+        self.assertEqual([x.lecture_id for x in res3], ["8829"])
+
+    def test_ics_export_and_state_store_diff(self) -> None:
+        item = LectureItem(
+            lecture_id="7288",
+            category="humanities",
+            topic="明德讲堂",
+            title="少年牛顿的知识世界",
+            hours="2",
+            location="主会场：雁栖湖 - 教一楼101",
+            lecture_time="2026-12-31 15:30-17:30",
+            audience="全校学生",
+            speaker="张三",
+            department="人文学院",
+            status_kind="open",
+            status_text="可报名",
+            detail_url="https://jwxk.ucas.ac.cn/subject/7288/humanityView",
+        )
+        ics = build_lecture_ics(item)
+        self.assertIn("BEGIN:VCALENDAR", ics)
+        self.assertIn("DTSTART;TZID=Asia/Shanghai:20261231T153000", ics)
+        self.assertIn("DTEND;TZID=Asia/Shanghai:20261231T173000", ics)
+        self.assertIn("TRIGGER:-PT30M", ics)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LectureStateStore(path=Path(tmp) / "lectures_state.json")
+            snap1, new1 = store.merge_fresh_lectures([item], humanities_stat="累计听讲座 16 次，其中有效 15 次")
+            self.assertEqual(new1, 0)  # 首次建立基线不全部标新
+            self.assertFalse(snap1.lectures[0].is_new)
+
+            item2 = LectureItem(
+                lecture_id="7299",
+                category="humanities",
+                topic="明德讲堂",
+                title="新增测试讲座",
+                hours="2",
+                location="主会场：玉泉路",
+                lecture_time="2027-01-05 19:00-21:00",
+                audience="本科生",
+                speaker="王五",
+                department="人文学院",
+                status_kind="upcoming",
+                status_text="待开放 01-02 12:00",
+            )
+            snap2, new2 = store.merge_fresh_lectures([item, item2])
+            self.assertEqual(new2, 1)
+            self.assertTrue(snap2.lectures[1].is_new)
+
+            snap2.scheduled.append(
+                ScheduledReservation(
+                    uid=item2.uid,
+                    lecture_id=item2.lecture_id,
+                    category=item2.category,
+                    topic=item2.topic,
+                    title=item2.title,
+                    lecture_time=item2.lecture_time,
+                    location=item2.location,
+                    list_url="https://jwxk.ucas.ac.cn/subject/humanityLecture",
+                    detail_url="",
+                    page_num=1,
+                    trigger_at="2027-01-02 12:00:00",
+                )
+            )
+            store.save(snap2)
+            reloaded = store.load()
+            self.assertEqual(len(reloaded.scheduled), 1)
+            self.assertEqual(reloaded.scheduled[0].trigger_at, "2027-01-02 12:00:00")
 
 
 if __name__ == "__main__":

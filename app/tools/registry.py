@@ -6,6 +6,7 @@ from collections import OrderedDict
 
 from .base import BaseTool
 from .course_eval import CourseEvalTool
+from .lecture_assistant import LectureAssistantTool
 from .overview import OverviewTool
 from .portal_launcher import PortalLauncherTool
 from .settings_view import SettingsTool
@@ -39,6 +40,7 @@ def build_default_registry() -> ToolRegistry:
     registry = ToolRegistry()
     registry.register(OverviewTool())
     registry.register(CourseEvalTool())
+    registry.register(LectureAssistantTool())
     registry.register(PortalLauncherTool())
     # --- 后续新增 SEP 实用工具请在此处继续 register(...) ---
     registry.register(SettingsTool())
