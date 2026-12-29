@@ -40,6 +40,29 @@ from app.core.lecture_models import (
     filter_lectures,
     parse_action_cell,
 )
+from app.core.mooc_http import (
+    MoocHttpClient,
+    MoocSessionExpiredError,
+    is_mooc_response_valid,
+    parse_course_context_html,
+    parse_courses_html,
+    parse_resources_html,
+    parse_semesters_html,
+    parse_works_html,
+)
+from app.core.mooc_models import (
+    MoocAssignment,
+    MoocCourse,
+    MoocResource,
+    MoocSemester,
+    MoocStateStore,
+    build_folder_index,
+    build_local_resource_path,
+    collect_resources_in_folder,
+    is_resource_downloaded,
+    parse_remaining_minutes,
+    sort_assignments_for_display,
+)
 from app.core.runner import TaskEvent, TaskHandle, TaskRunner
 from app.core.schedule import (
     ScheduleStore,
@@ -197,9 +220,10 @@ class FrameworkCoreTests(unittest.TestCase):
         self.assertIn("overview", ids)
         self.assertIn("course_eval", ids)
         self.assertIn("lecture_assistant", ids)
+        self.assertIn("mooc_assistant", ids)
         self.assertIn("portal_launcher", ids)
         self.assertIn("settings", ids)
-        self.assertEqual(len(reg.list_by_category("sep_tools")), 3)
+        self.assertEqual(len(reg.list_by_category("sep_tools")), 4)
 
     def test_task_runner_lifecycle_and_cancellation(self) -> None:
         runner = TaskRunner()
@@ -277,9 +301,10 @@ class FrameworkCoreTests(unittest.TestCase):
                     "overview",
                     "course_eval",
                     "lecture_assistant",
+                    "mooc_assistant",
                     "portal_launcher",
                     "settings",
-                    "lecture_assistant",
+                    "mooc_assistant",
                 ):
                     app.select_tool(tid)
                     app.root.update_idletasks()
@@ -722,6 +747,247 @@ class FastPathAndCacheTests(unittest.TestCase):
             ).strftime("%Y-%m-%d %H:%M:%S")
             store.save(snap_old)
             self.assertIsNone(store.get_cached_detail("humanities:104"))
+
+
+class MoocAdapterTests(unittest.TestCase):
+    def test_parse_semesters_courses_context_resources_and_works(self) -> None:
+        sem_html = (
+            '<div id="stukc"><select name="xq">'
+            '<option value="0">全部</option>'
+            '<option value="28" semesterNum="20261" selected="true">2026-2027秋季学期</option>'
+            '<option value="26" semesterNum="20252">2025-2026春季学期</option>'
+            "</select></div>"
+        )
+        sems = parse_semesters_html(sem_html)
+        self.assertEqual(len(sems), 3)
+        self.assertEqual(sems[0].name, "全部学期")
+        self.assertTrue(sems[1].is_default)
+        self.assertEqual((sems[1].section_id, sems[1].semester_num), ("28", "20261"))
+
+        course_html = (
+            '<li class="w_couritem" cid="1001" classid="2001" personid="3001" cname="数学物理方法">'
+            '<a href="/fyportal/courselist/entercoursenewfy?courseId=1001&clazzId=2001&cpi=3001">数学物理方法</a>'
+            '<p class="line2">刘晓东</p></li>'
+        )
+        courses = parse_courses_html(course_html, semester_id="28", semester_name="2026-2027秋季学期")
+        self.assertEqual(len(courses), 1)
+        self.assertEqual(courses[0].name, "数学物理方法")
+        self.assertEqual(courses[0].teacher, "刘晓东")
+        self.assertTrue(courses[0].enter_url.startswith("https://mooc.ucas.edu.cn/"))
+
+        ctx_html = (
+            '<input type="hidden" id="courseid" value="1001"/>'
+            '<input type="hidden" id="clazzid" value="2001"/>'
+            '<input type="hidden" id="cpi" value="3001"/>'
+            '<input type="hidden" id="enc" value="abc123"/>'
+            '<input type="hidden" id="workEnc" value="wenc456"/>'
+        )
+        ctx = parse_course_context_html(
+            "http://mooc.mooc.ucas.edu.cn/mooc2-ans/mycourse/stu?courseid=1001", ctx_html
+        )
+        self.assertEqual(ctx.enc, "abc123")
+        self.assertEqual(ctx.work_enc, "wenc456")
+
+        res_html = (
+            '<ul class="dataBody_td" id="f1" type="afolder" dataname="作业答案" isdown="1"></ul>'
+            '<ul class="dataBody_td" id="d1" type="pdf" dataname="Lec01.pdf" isdown="1">'
+            '<li class="operate_down"><a href="/mooc-ans/coursedata/downloadData?dataId=d1">下载</a></li>'
+            '<li class="dataBody_size_stu">120KB</li>'
+            '<li class="dataBody_creater_stu">助教</li>'
+            '<li class="dataBody_time_stu">10-29 12:58</li>'
+            "</ul>"
+            '<ul class="dataBody_td" id="d2" type="pdf" dataname="仅预览.pdf" isdown="0"></ul>'
+        )
+        folders, files = parse_resources_html(
+            res_html, base_url="http://mooc.mooc.ucas.edu.cn/mooc2-ans/coursedata/stu-datalist", course_id="1001"
+        )
+        self.assertEqual(folders, [("f1", "作业答案")])
+        self.assertEqual(len(files), 2)
+        self.assertTrue(files[0].downloadable)
+        self.assertEqual(files[0].size_text, "120KB")
+        self.assertFalse(files[1].downloadable)
+
+        work_html = (
+            '<div class="bottomList"><ul>'
+            '<li onclick="goTask()" data="/mooc-ans/mooc2/work/dowork?workId=w1">'
+            '<p class="overHidden2" title="实验报告1">实验报告1</p>'
+            '<p class="status">未交</p><div class="time">剩余12小时30分钟</div></li>'
+            '<li onclick="goTask()" data="/mooc-ans/mooc2/work/dowork?workId=w2">'
+            '<p class="overHidden2" title="实验报告2">实验报告2</p>'
+            '<p class="status">已完成</p><div class="time"></div></li>'
+            "</ul></div>"
+        )
+        works = parse_works_html(
+            work_html,
+            base_url="http://mooc.mooc.ucas.edu.cn/mooc-ans/mooc2/work/list",
+            course_id="1001",
+            course_name="基础物理实验",
+            semester_id="28",
+        )
+        self.assertEqual(len(works), 2)
+        self.assertTrue(works[0].is_unsubmitted)
+        self.assertTrue(works[0].is_urgent)
+        self.assertEqual(works[0].remaining_minutes, 12 * 60 + 30)
+        self.assertFalse(works[1].is_unsubmitted)
+
+    def test_mooc_state_store_diff_ignore_and_download_path(self) -> None:
+        self.assertEqual(parse_remaining_minutes("剩余2天3小时5分钟"), 2 * 1440 + 185)
+        self.assertIsNone(parse_remaining_minutes(""))
+
+        w_soon = MoocAssignment("w1", "c1", "数理", "作业1", "未交", "剩余5小时10分钟")
+        w_later = MoocAssignment("w2", "c1", "数理", "作业2", "未交", "剩余48小时0分钟")
+        w_noddl = MoocAssignment("w3", "c2", "实验", "非本组作业", "未交", "")
+        w_done = MoocAssignment("w4", "c1", "数理", "作业0", "已完成", "")
+
+        ordered = sort_assignments_for_display([w_done, w_noddl, w_later, w_soon], ignored_uids={w_noddl.uid})
+        self.assertEqual([w.work_id for w in ordered], ["w1", "w2", "w3", "w4"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MoocStateStore(path=Path(tmp) / "mooc_state.json")
+            # 首次同步建立基线，不全部标新
+            snap1, new1 = store.merge_assignments([w_soon, w_noddl, w_done], semester_id="28")
+            self.assertEqual(new1, 0)
+            self.assertEqual(snap1.active_unsubmitted_count(), 2)
+
+            # 忽略非本组作业后，红点计数减 1
+            snap2 = store.set_work_ignored(w_noddl.uid, True)
+            self.assertEqual(snap2.active_unsubmitted_count(), 1)
+
+            # 第二次同步出现新作业 w_later -> 标新
+            snap3, new3 = store.merge_assignments([w_soon, w_later, w_noddl, w_done], semester_id="28")
+            self.assertEqual(new3, 1)
+            self.assertTrue(next(x for x in snap3.assignments if x.work_id == "w2").is_new)
+            self.assertEqual(snap3.active_unsubmitted_count(), 2)
+
+            # 资源路径映射与已下载判定
+            res = MoocResource("d1", "c1", "第1讲:导论.pdf", "pdf", "第一章/课件", "1MB", "", "", True, "http://x/dl")
+            dl_root = Path(tmp) / "downloads"
+            target = build_local_resource_path(dl_root, res, keep_subfolders=True)
+            self.assertIn("第一章", str(target))
+            self.assertFalse(is_resource_downloaded(dl_root, res, keep_subfolders=True))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b"pdf-content")
+            self.assertTrue(is_resource_downloaded(dl_root, res, keep_subfolders=True))
+
+            # 剥离文件夹模式直接放在下载区根目录
+            flat_target = build_local_resource_path(dl_root, res, keep_subfolders=False)
+            self.assertEqual(flat_target.parent, dl_root)
+
+            # 文件夹层级索引与整夹文件收集
+            res_list = [
+                MoocResource("r1", "c1", "大纲.pdf", "pdf", ""),
+                MoocResource("r2", "c1", "讲义1.pdf", "pdf", "第一章/课件"),
+                MoocResource("r3", "c1", "习题1.pdf", "pdf", "第一章/作业"),
+                MoocResource("r4", "c1", "总复习.pdf", "pdf", "期末"),
+            ]
+            children, files_map = build_folder_index(res_list)
+            self.assertEqual(children[""], ["第一章", "期末"])
+            self.assertEqual(children["第一章"], ["第一章/课件", "第一章/作业"])
+            self.assertEqual([x.data_id for x in files_map[""]], ["r1"])
+            self.assertEqual(
+                [x.data_id for x in collect_resources_in_folder(res_list, "第一章")],
+                ["r2", "r3"],
+            )
+
+    def test_mooc_http_expiry_detection_and_recursive_folders(self) -> None:
+        self.assertFalse(is_mooc_response_valid("https://passport.mooc.ucas.edu.cn/login", 200, "login"))
+        self.assertTrue(is_mooc_response_valid("https://mooc.ucas.edu.cn/fyportal/courselist/course", 200, "ok"))
+
+        fake_sess = MagicMock(spec=requests.Session)
+        # 1. enter course -> 2. root folder (contains 1 subfolder + 1 file) -> 3. subfolder (1 file)
+        r_course = MagicMock(
+            url="http://mooc.mooc.ucas.edu.cn/mooc2-ans/mycourse/stu?courseid=1001&clazzid=2001&cpi=3001&enc=e1",
+            status_code=200,
+            text='<input id="enc" value="e1"/>',
+            apparent_encoding="utf-8",
+            encoding="utf-8",
+        )
+        r_root = MagicMock(
+            url="http://mooc.mooc.ucas.edu.cn/mooc2-ans/coursedata/stu-datalist",
+            status_code=200,
+            text=(
+                '<ul class="dataBody_td" id="sub1" type="afolder" dataname="参考答案"></ul>'
+                '<ul class="dataBody_td" id="f_root" type="pdf" dataname="大纲.pdf" isdown="1">'
+                '<li class="operate_down"><a href="/dl?id=f_root">下载</a></li></ul>'
+            ),
+            apparent_encoding="utf-8",
+            encoding="utf-8",
+        )
+        r_sub = MagicMock(
+            url="http://mooc.mooc.ucas.edu.cn/mooc2-ans/coursedata/stu-datalist?dataId=sub1",
+            status_code=200,
+            text=(
+                '<ul class="dataBody_td" id="f_sub" type="pdf" dataname="答案1.pdf" isdown="1">'
+                '<li class="operate_down"><a href="/dl?id=f_sub">下载</a></li></ul>'
+            ),
+            apparent_encoding="utf-8",
+            encoding="utf-8",
+        )
+        fake_sess.get.side_effect = [r_course, r_root, r_sub]
+
+        cli = MoocHttpClient(session=fake_sess)
+        course = MoocCourse("1001", "2001", "3001", "测试课", "老师", "https://mooc.ucas.edu.cn/enter")
+        files = cli.fetch_course_resources(course)
+        self.assertEqual(len(files), 2)
+        self.assertEqual(files[0].folder_path, "")
+        self.assertEqual(files[1].folder_path, "参考答案")
+
+        exp_sess = MagicMock(spec=requests.Session)
+        exp_sess.get.return_value = MagicMock(
+            url="https://passport.mooc.ucas.edu.cn/login", status_code=200, text="请先登录"
+        )
+        exp_cli = MoocHttpClient(session=exp_sess)
+        with self.assertRaises(MoocSessionExpiredError):
+            exp_cli.fetch_semesters()
+
+    def test_mooc_panel_navigation_and_folder_toggle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = SettingsStore(path=Path(tmp) / "settings.json")
+            app = SepToolkitApp(settings=settings)
+            try:
+                app.root.withdraw()
+                app.select_tool("mooc_assistant")
+                panel = app._panels["mooc_assistant"]
+                # 注入内存测试数据，验证「作业提醒 -> 进入资料 -> 文件夹开关 -> 返回作业」完整闭环
+                c = MoocCourse("c1", "clz1", "p1", "组合数学", "周立", "https://mooc.ucas.edu.cn/enter", "28", "2026-2027秋")
+                panel._snapshot.courses_by_semester["28"] = [c]
+                panel._snapshot.default_semester_id = "28"
+                panel._selected_semester_id = "28"
+                panel._snapshot.resources_by_course["c1"] = [
+                    MoocResource("d1", "c1", "讲义.pdf", "pdf", "第一章", "1MB", "", "", True, "http://x/1"),
+                    MoocResource("d2", "c1", "大纲.pdf", "pdf", "", "200KB", "", "", True, "http://x/2"),
+                ]
+
+                # 切到作业提醒：不残留已删除的「查未交作业」按钮，默认课程筛选为「全部课程」
+                panel._switch_mode("works")
+                app.root.update_idletasks()
+                self.assertFalse(hasattr(panel, "_sync_works_btn"))
+                self.assertEqual(panel._course_var.get(), "全部课程")
+
+                # 从作业提醒进入「组合数学」课程资料：显示返回按钮，并支持文件夹树 / 平铺切换
+                panel._enter_course_resources(c)
+                app.root.update_idletasks()
+                self.assertEqual(panel._mode, "resources")
+                self.assertEqual(panel._back_wrap.winfo_manager(), "pack")
+                self.assertEqual(panel._course_var.get(), "组合数学")
+
+                panel._on_folder_mode_toggled(True)
+                app.root.update_idletasks()
+                self.assertGreaterEqual(len(panel._tree_folder_by_iid), 1)
+                self.assertEqual(panel._resource_folder_frame.winfo_manager(), "pack")
+
+                panel._on_folder_mode_toggled(False)
+                app.root.update_idletasks()
+                self.assertEqual(len(panel._flat_resource_by_iid), 2)
+                self.assertEqual(panel._resource_flat_frame.winfo_manager(), "pack")
+
+                # 一键返回：精准回到进入前的「作业提醒」页，且课程筛选仍保持「全部课程」不被「组合数学」污染
+                panel._go_back()
+                app.root.update_idletasks()
+                self.assertEqual(panel._mode, "works")
+                self.assertEqual(panel._course_var.get(), "全部课程")
+            finally:
+                app.root.destroy()
 
 
 if __name__ == "__main__":

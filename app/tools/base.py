@@ -57,6 +57,7 @@ class ToolContext:
         open_sep_login: Callable[[], None],
         check_sep_session: Callable[[bool], None],
         log_local: Callable[[str, str], None],
+        set_tool_badge: Callable[[str, str, str], None] | None = None,
     ):
         self.theme_manager = theme_manager
         self.settings = settings
@@ -68,6 +69,7 @@ class ToolContext:
         self.open_sep_login = open_sep_login
         self.check_sep_session = check_sep_session
         self.log_local = log_local
+        self.set_tool_badge = set_tool_badge or (lambda _tid, _text, _tone="neutral": None)
 
     @property
     def palette(self) -> ThemePalette:

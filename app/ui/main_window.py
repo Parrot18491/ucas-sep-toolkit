@@ -69,6 +69,7 @@ class SidebarNavItem(tk.Frame):
         self._command = command
         self._active = False
         self._hovered = False
+        self._badge_tone = "neutral"
 
         self._indicator = tk.Frame(self, width=3, bg=palette.sidebar_bg)
         self._indicator.pack(side="left", fill="y", pady=4)
@@ -87,28 +88,37 @@ class SidebarNavItem(tk.Frame):
         )
         self._label.pack(side="left", fill="x", expand=True)
 
-        self._badge: tk.Label | None = None
+        self._badge = tk.Label(
+            self._body,
+            text=badge,
+            font=FONTS["caption"],
+            fg=palette.ink_muted,
+            bg=palette.surface_subtle,
+            padx=5,
+            pady=1,
+            cursor="hand2",
+        )
         if badge:
-            self._badge = tk.Label(
-                self._body,
-                text=badge,
-                font=FONTS["caption"],
-                fg=palette.ink_muted,
-                bg=palette.surface_subtle,
-                padx=5,
-                pady=1,
-                cursor="hand2",
-            )
             self._badge.pack(side="right")
 
-        widgets: list[tk.Misc] = [self, self._indicator, self._body, self._label]
-        if self._badge is not None:
-            widgets.append(self._badge)
+        widgets: list[tk.Misc] = [self, self._indicator, self._body, self._label, self._badge]
         for w in widgets:
             w.bind("<Enter>", self._on_enter)
             w.bind("<Leave>", self._on_leave)
             w.bind("<ButtonRelease-1>", self._on_click)
 
+        self._refresh()
+
+    def set_badge(self, text: str, tone: str = "neutral") -> None:
+        self._badge_tone = tone
+        if text:
+            self._badge.configure(text=text)
+            if not self._badge.winfo_ismapped():
+                self._badge.pack(side="right")
+        else:
+            self._badge.configure(text="")
+            if self._badge.winfo_ismapped():
+                self._badge.pack_forget()
         self._refresh()
 
     def set_active(self, active: bool) -> None:
@@ -148,10 +158,17 @@ class SidebarNavItem(tk.Frame):
         self._indicator.configure(bg=ind)
         self._body.configure(bg=bg)
         self._label.configure(bg=bg, fg=fg, font=font)
-        if self._badge is not None:
+        if self._badge_tone == "danger":
+            self._badge.configure(bg=p.danger_bg, fg=p.danger, font=FONTS["caption"])
+        elif self._badge_tone == "warn":
+            self._badge.configure(bg=p.warn_bg, fg=p.warn, font=FONTS["caption"])
+        elif self._badge_tone == "success":
+            self._badge.configure(bg=p.success_bg, fg=p.success, font=FONTS["caption"])
+        else:
             self._badge.configure(
                 bg=p.surface if self._active else p.surface_subtle,
                 fg=p.ink_secondary if self._active else p.ink_muted,
+                font=FONTS["caption"],
             )
 
     def apply_theme(self, palette: ThemePalette) -> None:
@@ -201,9 +218,11 @@ class SepToolkitApp:
             open_sep_login=self.open_sep_login,
             check_sep_session=self.check_sep_session,
             log_local=self.log_local,
+            set_tool_badge=self.set_tool_badge,
         )
 
         self._build_layout()
+        self._init_cached_tool_badges()
         self.theme_manager.subscribe(self._apply_theme)
         self._apply_theme(self.theme_manager.palette)
 
@@ -452,6 +471,23 @@ class SepToolkitApp:
             )
             item.pack(fill="x", padx=8, pady=1)
             self._nav_items[tool.tool_id] = item
+
+    def _init_cached_tool_badges(self) -> None:
+        """启动时根据本地缓存快速刷新侧边栏红点角标（如 MOOC 未交作业数）。"""
+        try:
+            from ..core.mooc_models import MoocStateStore
+
+            snap = MoocStateStore().load()
+            cnt = snap.active_unsubmitted_count()
+            if cnt > 0:
+                self.set_tool_badge("mooc_assistant", f"● {cnt}", "danger")
+        except Exception:
+            pass
+
+    def set_tool_badge(self, tool_id: str, text: str, tone: str = "neutral") -> None:
+        item = self._nav_items.get(tool_id)
+        if item is not None:
+            item.set_badge(text, tone)
 
     def select_tool(self, tool_id: str) -> None:
         tool = self.registry.get(tool_id)
