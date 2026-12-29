@@ -1,4 +1,4 @@
-"""讲座助手：按专题分类与关键词筛选科学前沿/人文讲座，支持即时与到点单次预约（方案 B）。"""
+"""讲座助手：极简全高讲座列表、专题/关键词筛选、课表软冲突隐藏与行内到点自动预约。"""
 
 from __future__ import annotations
 
@@ -22,33 +22,33 @@ from ..core.lecture_models import (
     parse_trigger_datetime,
 )
 from ..core.runner import TaskHandle
+from ..core.schedule import ScheduleStore, TermSchedule, detect_lecture_conflicts
 from ..theme import FONTS, ThemePalette
-from ..ui.widgets import Card, FlatButton, StatusPill
+from ..ui.widgets import FlatButton
 from .base import BaseTool, ToolContext, ToolPanel
 
-_TREE_COLUMNS: tuple[tuple[str, str, int, str], ...] = (
-    ("topic", "讲座专题", 155, "w"),
-    ("title", "讲座名称", 215, "w"),
-    ("hours", "学时", 42, "center"),
-    ("location", "讲座地点", 160, "w"),
-    ("lecture_time", "讲座时间", 132, "center"),
-    ("audience", "面向对象", 74, "center"),
-    ("speaker", "主讲人", 68, "center"),
-    ("department", "部门", 125, "w"),
-    ("status", "预约状态", 112, "center"),
+# 宽裕列宽，避免高分屏表头被截断；讲座名称列自动拉伸填充多余宽度
+_TREE_COLUMNS: tuple[tuple[str, str, int, str, bool], ...] = (
+    ("topic", "讲座专题", 185, "w", False),
+    ("title", "讲座名称", 260, "w", True),
+    ("hours", "学时", 54, "center", False),
+    ("location", "讲座地点", 185, "w", False),
+    ("lecture_time", "讲座时间", 154, "center", False),
+    ("audience", "面向对象", 90, "center", False),
+    ("speaker", "主讲人", 84, "center", False),
+    ("department", "部门", 145, "w", False),
+    ("status", "状态", 185, "center", False),
 )
 
 
-def _format_countdown(delta_seconds: float) -> str:
-    sec = int(delta_seconds)
-    if sec <= 0:
-        return "即将触发"
+def _format_short_countdown(delta_seconds: float) -> str:
+    sec = max(0, int(delta_seconds))
     days, rem = divmod(sec, 86400)
     hours, rem = divmod(rem, 3600)
     mins, secs = divmod(rem, 60)
     if days > 0:
-        return f"还有 {days}天 {hours:02d}:{mins:02d}:{secs:02d}"
-    return f"还有 {hours:02d}:{mins:02d}:{secs:02d}"
+        return f"{days}天{hours:02d}:{mins:02d}"
+    return f"{hours:02d}:{mins:02d}:{secs:02d}"
 
 
 def _safe_filename(name: str) -> str:
@@ -56,8 +56,13 @@ def _safe_filename(name: str) -> str:
     return cleaned[:48] or "lecture"
 
 
+def _extract_valid_count(stat_text: str) -> str:
+    m = re.search(r"有效\s*(\d+)\s*次", stat_text or "")
+    return m.group(1) if m else ""
+
+
 class LectureAssistantPanel(ToolPanel):
-    """护眼极简风格：讲座更新筛选（专题分类 + 9 列表格）与到点单次预约助手。"""
+    """聚焦讲座列表的极简护眼界面：顶部两行筛选条 + 全高 9 列表格 + 底部单行操作栏。"""
 
     def __init__(self, parent: tk.Misc, ctx: ToolContext):
         super().__init__(parent, ctx)
@@ -65,355 +70,325 @@ class LectureAssistantPanel(ToolPanel):
         saved = ctx.settings.get_tool_config("lecture_assistant")
 
         self._store = LectureStateStore()
+        self._schedule_store = ScheduleStore()
         self._snapshot: LectureStateSnapshot = self._store.load()
-        self._filtered_items: list[LectureItem] = []
+        self._schedule: TermSchedule = self._schedule_store.load()
+
         self._item_by_iid: dict[str, LectureItem] = {}
+        self._iid_by_uid: dict[str, str] = {}
+        self._conflicts_by_uid: dict[str, list[str]] = {}
         self._sort_col: str = ""
         self._sort_reverse: bool = False
         self._tick_job: str | None = None
         self._in_flight_sched_uid: str = ""
 
-        self._cards: list[Card] = []
         self._buttons: list[FlatButton] = []
         self._busy_buttons: list[FlatButton] = []
         self._surface_frames: list[tk.Frame] = []
-        self._labels_primary: list[tk.Label] = []
+        self._bg_frames: list[tk.Frame] = []
         self._labels_secondary: list[tk.Label] = []
         self._labels_muted: list[tk.Label] = []
         self._entries: list[tk.Entry] = []
         self._checkbuttons: list[tk.Checkbutton] = []
-        self._sched_rows: dict[str, tuple[tk.Frame, tk.Frame, tk.Label, tk.Label, StatusPill, FlatButton]] = {}
 
         # --------------------------------------------------------------
-        # 卡片 1：更新拉取与专题 / 关键词筛选
+        # 顶部紧凑两行工具条（无标题、无赘述说明）
         # --------------------------------------------------------------
-        filter_card = Card(
+        self._toolbar = tk.Frame(
             self,
-            p,
-            title="专题分类与筛选",
-            subtitle="拉取教务系统「科学前沿讲座」与「人文讲座」，按专题分类和自定义关键词只展示你感兴趣的场次。",
-        )
-        filter_card.pack(fill="x", pady=(0, 14))
-        self._cards.append(filter_card)
-
-        # 顶部控制行：刷新 + 抓取页数 + 听讲统计摘要
-        top_row = tk.Frame(filter_card.body, bg=p.surface)
-        top_row.pack(fill="x", pady=(0, 12))
-        self._surface_frames.append(top_row)
-
-        self._refresh_btn = FlatButton(
-            top_row,
-            p,
-            text="刷新讲座列表",
-            command=self._refresh_lectures,
-            variant="primary",
-        )
-        self._refresh_btn.pack(side="left", padx=(0, 10))
-        self._buttons.append(self._refresh_btn)
-        self._busy_buttons.append(self._refresh_btn)
-
-        pages_lbl = tk.Label(
-            top_row, text="每类抓取页数", font=FONTS["small"], fg=p.ink_secondary, bg=p.surface
-        )
-        pages_lbl.pack(side="left", padx=(4, 6))
-        self._labels_secondary.append(pages_lbl)
-
-        self._pages_var = tk.StringVar(value=str(saved.get("pages_per_category") or "3"))
-        self._pages_combo = ttk.Combobox(
-            top_row,
-            textvariable=self._pages_var,
-            values=["2", "3", "5"],
-            width=4,
-            state="readonly",
-            font=FONTS["small"],
-        )
-        self._pages_combo.pack(side="left", padx=(0, 14))
-        self._pages_combo.bind("<<ComboboxSelected>>", lambda _e: self._save_filter_prefs())
-
-        self._stat_label = tk.Label(
-            top_row,
-            text="",
-            font=FONTS["small"],
-            fg=p.ink_muted,
-            bg=p.surface,
-            anchor="e",
-        )
-        self._stat_label.pack(side="right", fill="x", expand=True)
-        self._labels_muted.append(self._stat_label)
-
-        # 筛选行 1：类别 + 专题分类 + 校区 + 面向对象
-        flt_row1 = tk.Frame(filter_card.body, bg=p.surface)
-        flt_row1.pack(fill="x", pady=(0, 10))
-        self._surface_frames.append(flt_row1)
-
-        self._cat_var = tk.StringVar(value=str(saved.get("category") or "全部类别"))
-        self._add_labeled_combo(
-            flt_row1,
-            "类别",
-            self._cat_var,
-            ["全部类别", "科学前沿讲座", "人文讲座"],
-            width=13,
-            on_change=self._on_category_or_filter_changed,
-        )
-
-        self._topic_var = tk.StringVar(value="全部专题")
-        self._topic_combo = self._add_labeled_combo(
-            flt_row1,
-            "讲座专题",
-            self._topic_var,
-            ["全部专题"],
-            width=26,
-            on_change=self._apply_filter_and_save,
-        )
-
-        self._campus_var = tk.StringVar(value=str(saved.get("campus") or "全部校区"))
-        self._add_labeled_combo(
-            flt_row1,
-            "校区",
-            self._campus_var,
-            list(CAMPUS_CHOICES),
-            width=10,
-            on_change=self._apply_filter_and_save,
-        )
-
-        self._audience_var = tk.StringVar(value=str(saved.get("audience") or "全部"))
-        self._add_labeled_combo(
-            flt_row1,
-            "面向对象",
-            self._audience_var,
-            list(AUDIENCE_CHOICES),
-            width=11,
-            on_change=self._apply_filter_and_save,
-        )
-
-        # 筛选行 2：感兴趣关键词 + 排除词 + 快捷勾选
-        flt_row2 = tk.Frame(filter_card.body, bg=p.surface)
-        flt_row2.pack(fill="x", pady=(0, 8))
-        self._surface_frames.append(flt_row2)
-
-        kw_lbl = tk.Label(
-            flt_row2, text="感兴趣筛选词", font=FONTS["small"], fg=p.ink_secondary, bg=p.surface
-        )
-        kw_lbl.pack(side="left", padx=(0, 6))
-        self._labels_secondary.append(kw_lbl)
-
-        self._kw_var = tk.StringVar(value=str(saved.get("keywords") or ""))
-        self._kw_entry = tk.Entry(
-            flt_row2,
-            textvariable=self._kw_var,
-            font=FONTS["body"],
-            relief="flat",
-            highlightthickness=1,
-            bd=4,
-            width=26,
-        )
-        self._kw_entry.pack(side="left", fill="x", expand=True, padx=(0, 14))
-        self._kw_entry.bind("<KeyRelease>", lambda _e: self._apply_filter_and_save())
-        self._entries.append(self._kw_entry)
-
-        exc_lbl = tk.Label(
-            flt_row2, text="排除词", font=FONTS["small"], fg=p.ink_secondary, bg=p.surface
-        )
-        exc_lbl.pack(side="left", padx=(0, 6))
-        self._labels_secondary.append(exc_lbl)
-
-        self._exc_var = tk.StringVar(value=str(saved.get("exclude_keywords") or ""))
-        self._exc_entry = tk.Entry(
-            flt_row2,
-            textvariable=self._exc_var,
-            font=FONTS["body"],
-            relief="flat",
-            highlightthickness=1,
-            bd=4,
-            width=18,
-        )
-        self._exc_entry.pack(side="left", fill="x", expand=True)
-        self._exc_entry.bind("<KeyRelease>", lambda _e: self._apply_filter_and_save())
-        self._entries.append(self._exc_entry)
-
-        flt_row3 = tk.Frame(filter_card.body, bg=p.surface)
-        flt_row3.pack(fill="x")
-        self._surface_frames.append(flt_row3)
-
-        self._hide_closed_var = tk.BooleanVar(value=bool(saved.get("hide_closed", True)))
-        cb_hide = tk.Checkbutton(
-            flt_row3,
-            text="隐藏「预约已结束」",
-            variable=self._hide_closed_var,
-            command=self._apply_filter_and_save,
-            font=FONTS["small"],
-            cursor="hand2",
-        )
-        cb_hide.pack(side="left", padx=(0, 16))
-        self._checkbuttons.append(cb_hide)
-
-        self._only_res_var = tk.BooleanVar(value=bool(saved.get("only_reservable", False)))
-        cb_res = tk.Checkbutton(
-            flt_row3,
-            text="仅看「可报名 / 待开放预约」",
-            variable=self._only_res_var,
-            command=self._apply_filter_and_save,
-            font=FONTS["small"],
-            cursor="hand2",
-        )
-        cb_res.pack(side="left", padx=(0, 16))
-        self._checkbuttons.append(cb_res)
-
-        kw_hint = tk.Label(
-            flt_row3,
-            text="多个词用逗号或空格分隔（同时匹配专题、名称、主讲人、部门与地点）",
-            font=FONTS["caption"],
-            fg=p.ink_muted,
-            bg=p.surface,
-        )
-        kw_hint.pack(side="right")
-        self._labels_muted.append(kw_hint)
-
-        # --------------------------------------------------------------
-        # 卡片 2：讲座预览表格（与教务系统截图一致的 9 列表格）
-        # --------------------------------------------------------------
-        table_card = Card(
-            self,
-            p,
-            title="讲座列表",
-            subtitle="按教务系统 9 列样式展示；点击表头可排序（点「讲座专题」即可按专题归类），双击可查看详情。",
-        )
-        table_card.pack(fill="x", pady=(0, 14))
-        self._cards.append(table_card)
-
-        self._count_label = tk.Label(
-            table_card.body,
-            text="暂无数据，请点击上方「刷新讲座列表」。",
-            font=FONTS["small"],
-            fg=p.ink_secondary,
-            bg=p.surface,
-            anchor="w",
-        )
-        self._count_label.pack(fill="x", pady=(0, 8))
-        self._labels_secondary.append(self._count_label)
-
-        tree_wrap = tk.Frame(
-            table_card.body,
             bg=p.surface,
             highlightthickness=1,
             highlightbackground=p.border,
         )
-        tree_wrap.pack(fill="x", pady=(0, 10))
-        self._tree_wrap = tree_wrap
+        self._toolbar.pack(fill="x", pady=(0, 10))
+
+        bar_inner = tk.Frame(self._toolbar, bg=p.surface)
+        bar_inner.pack(fill="x", padx=12, pady=10)
+        self._surface_frames.append(bar_inner)
+
+        # Row 1: 核心按钮 + 分类下拉 + 右侧极简数字统计
+        row1 = tk.Frame(bar_inner, bg=p.surface)
+        row1.pack(fill="x", pady=(0, 8))
+        self._surface_frames.append(row1)
+
+        self._refresh_btn = FlatButton(
+            row1,
+            p,
+            text="刷新讲座",
+            command=self._refresh_lectures,
+            variant="primary",
+            padx=12,
+            pady=5,
+            font=FONTS["small"],
+        )
+        self._refresh_btn.pack(side="left", padx=(0, 6))
+        self._buttons.append(self._refresh_btn)
+        self._busy_buttons.append(self._refresh_btn)
+
+        self._sync_sched_btn = FlatButton(
+            row1,
+            p,
+            text="同步课表",
+            command=self._sync_schedule,
+            variant="secondary",
+            padx=10,
+            pady=5,
+            font=FONTS["small"],
+        )
+        self._sync_sched_btn.pack(side="left", padx=(0, 12))
+        self._buttons.append(self._sync_sched_btn)
+        self._busy_buttons.append(self._sync_sched_btn)
+
+        raw_cat = str(saved.get("category") or "全部")
+        if "前沿" in raw_cat:
+            init_cat = "科学前沿"
+        elif "人文" in raw_cat:
+            init_cat = "人文讲座"
+        else:
+            init_cat = "全部"
+        self._cat_var = tk.StringVar(value=init_cat)
+        self._add_combo(
+            row1,
+            "类别",
+            self._cat_var,
+            ["全部", "科学前沿", "人文讲座"],
+            width=9,
+            on_change=self._on_category_changed,
+        )
+
+        self._topic_var = tk.StringVar(value="全部专题")
+        self._topic_combo = self._add_combo(
+            row1,
+            "专题",
+            self._topic_var,
+            ["全部专题"],
+            width=22,
+            on_change=self._apply_filter_and_save,
+        )
+
+        self._campus_var = tk.StringVar(value=str(saved.get("campus") or "全部校区"))
+        self._add_combo(
+            row1,
+            "校区",
+            self._campus_var,
+            list(CAMPUS_CHOICES),
+            width=8,
+            on_change=self._apply_filter_and_save,
+        )
+
+        self._audience_var = tk.StringVar(value=str(saved.get("audience") or "全部"))
+        self._add_combo(
+            row1,
+            "对象",
+            self._audience_var,
+            list(AUDIENCE_CHOICES),
+            width=9,
+            on_change=self._apply_filter_and_save,
+        )
+
+        self._pages_var = tk.StringVar(value=str(saved.get("pages_per_category") or "3"))
+        self._add_combo(
+            row1,
+            "页数",
+            self._pages_var,
+            ["2", "3", "5"],
+            width=3,
+            on_change=self._save_filter_prefs,
+        )
+
+        self._meta_label = tk.Label(
+            row1,
+            text="",
+            font=FONTS["caption"],
+            fg=p.ink_muted,
+            bg=p.surface,
+            anchor="e",
+        )
+        self._meta_label.pack(side="right", fill="x", expand=True)
+        self._labels_muted.append(self._meta_label)
+
+        # Row 2: 关键词筛选 + 软规则复选开关
+        row2 = tk.Frame(bar_inner, bg=p.surface)
+        row2.pack(fill="x")
+        self._surface_frames.append(row2)
+
+        kw_lbl = tk.Label(row2, text="筛选词", font=FONTS["small"], fg=p.ink_secondary, bg=p.surface)
+        kw_lbl.pack(side="left", padx=(0, 5))
+        self._labels_secondary.append(kw_lbl)
+
+        self._kw_var = tk.StringVar(value=str(saved.get("keywords") or ""))
+        self._kw_entry = tk.Entry(
+            row2,
+            textvariable=self._kw_var,
+            font=FONTS["small"],
+            relief="flat",
+            highlightthickness=1,
+            bd=3,
+            width=22,
+        )
+        self._kw_entry.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        self._kw_entry.bind("<KeyRelease>", lambda _e: self._apply_filter_and_save())
+        self._entries.append(self._kw_entry)
+
+        exc_lbl = tk.Label(row2, text="排除词", font=FONTS["small"], fg=p.ink_secondary, bg=p.surface)
+        exc_lbl.pack(side="left", padx=(0, 5))
+        self._labels_secondary.append(exc_lbl)
+
+        self._exc_var = tk.StringVar(value=str(saved.get("exclude_keywords") or ""))
+        self._exc_entry = tk.Entry(
+            row2,
+            textvariable=self._exc_var,
+            font=FONTS["small"],
+            relief="flat",
+            highlightthickness=1,
+            bd=3,
+            width=14,
+        )
+        self._exc_entry.pack(side="left", fill="x", expand=True, padx=(0, 12))
+        self._exc_entry.bind("<KeyRelease>", lambda _e: self._apply_filter_and_save())
+        self._entries.append(self._exc_entry)
+
+        self._hide_closed_var = tk.BooleanVar(value=bool(saved.get("hide_closed", True)))
+        self._add_checkbox(row2, "隐藏已结束", self._hide_closed_var)
+
+        self._hide_conflict_var = tk.BooleanVar(value=bool(saved.get("hide_conflicts", False)))
+        self._add_checkbox(row2, "隐藏冲突讲座", self._hide_conflict_var)
+
+        self._only_res_var = tk.BooleanVar(value=bool(saved.get("only_reservable", False)))
+        self._add_checkbox(row2, "仅可约/待开放", self._only_res_var)
+
+        self._only_sched_var = tk.BooleanVar(value=False)
+        self._sched_cb = self._add_checkbox(row2, "仅已定时", self._only_sched_var, save=False)
+
+        # --------------------------------------------------------------
+        # 核心主体：大幅放大的全高 9 列讲座表格（整合定时预约状态与冲突软提示）
+        # --------------------------------------------------------------
+        self._tree_wrap = tk.Frame(
+            self,
+            bg=p.surface,
+            highlightthickness=1,
+            highlightbackground=p.border,
+        )
+        self._tree_wrap.pack(fill="both", expand=True, pady=(0, 10))
 
         col_ids = [c[0] for c in _TREE_COLUMNS]
         self._tree = ttk.Treeview(
-            tree_wrap,
+            self._tree_wrap,
             columns=col_ids,
             show="headings",
-            height=11,
             selectmode="browse",
             style="Lecture.Treeview",
         )
-        for col_id, col_text, col_width, col_anchor in _TREE_COLUMNS:
+        for col_id, col_text, col_width, col_anchor, col_stretch in _TREE_COLUMNS:
             self._tree.heading(
                 col_id,
                 text=col_text,
                 anchor="w" if col_anchor == "w" else "center",
                 command=lambda cid=col_id: self._sort_by(cid),
             )
-            self._tree.column(col_id, width=col_width, minwidth=40, anchor=col_anchor, stretch=False)
+            self._tree.column(
+                col_id,
+                width=col_width,
+                minwidth=min(col_width, 50),
+                anchor=col_anchor,
+                stretch=col_stretch,
+            )
 
-        v_scroll = ttk.Scrollbar(tree_wrap, orient="vertical", command=self._tree.yview)
-        h_scroll = ttk.Scrollbar(tree_wrap, orient="horizontal", command=self._tree.xview)
+        v_scroll = ttk.Scrollbar(self._tree_wrap, orient="vertical", command=self._tree.yview)
+        h_scroll = ttk.Scrollbar(self._tree_wrap, orient="horizontal", command=self._tree.xview)
         self._tree.configure(yscrollcommand=v_scroll.set, xscrollcommand=h_scroll.set)
 
         self._tree.grid(row=0, column=0, sticky="nsew")
         v_scroll.grid(row=0, column=1, sticky="ns")
         h_scroll.grid(row=1, column=0, sticky="ew")
-        tree_wrap.grid_rowconfigure(0, weight=1)
-        tree_wrap.grid_columnconfigure(0, weight=1)
+        self._tree_wrap.grid_rowconfigure(0, weight=1)
+        self._tree_wrap.grid_columnconfigure(0, weight=1)
 
         self._tree.bind("<<TreeviewSelect>>", lambda _e: self._sync_selection_buttons())
         self._tree.bind("<Double-1>", lambda _e: self._view_selected_detail())
 
-        # 表格下方操作栏
-        op_row = tk.Frame(table_card.body, bg=p.surface)
-        op_row.pack(fill="x")
-        self._surface_frames.append(op_row)
+        # --------------------------------------------------------------
+        # 底部单行操作栏
+        # --------------------------------------------------------------
+        bottom_bar = tk.Frame(self, bg=p.bg)
+        bottom_bar.pack(fill="x")
+        self._bg_frames.append(bottom_bar)
 
         self._detail_btn = FlatButton(
-            op_row,
+            bottom_bar,
             p,
             text="查看详情",
             command=self._view_selected_detail,
             variant="secondary",
+            padx=12,
+            pady=5,
+            font=FONTS["small"],
         )
-        self._detail_btn.pack(side="left", padx=(0, 10))
+        self._detail_btn.pack(side="left", padx=(0, 8))
         self._buttons.append(self._detail_btn)
         self._busy_buttons.append(self._detail_btn)
 
         self._reserve_now_btn = FlatButton(
-            op_row,
+            bottom_bar,
             p,
-            text="立即预约（单次）",
+            text="立即预约",
             command=self._reserve_selected_now,
             variant="primary",
+            padx=12,
+            pady=5,
+            font=FONTS["small"],
         )
-        self._reserve_now_btn.pack(side="left", padx=(0, 10))
+        self._reserve_now_btn.pack(side="left", padx=(0, 8))
         self._buttons.append(self._reserve_now_btn)
         self._busy_buttons.append(self._reserve_now_btn)
 
         self._schedule_btn = FlatButton(
-            op_row,
+            bottom_bar,
             p,
-            text="设为到点自动预约",
-            command=self._schedule_selected_lecture,
+            text="到点预约",
+            command=self._toggle_schedule_selected,
             variant="secondary",
+            padx=12,
+            pady=5,
+            font=FONTS["small"],
         )
-        self._schedule_btn.pack(side="left", padx=(0, 10))
+        self._schedule_btn.pack(side="left", padx=(0, 8))
         self._buttons.append(self._schedule_btn)
 
         self._ics_btn = FlatButton(
-            op_row,
+            bottom_bar,
             p,
-            text="导出日历 (.ics)",
+            text="导出日历",
             command=self._export_selected_ics,
             variant="ghost",
+            padx=10,
+            pady=5,
+            font=FONTS["small"],
         )
         self._ics_btn.pack(side="left")
         self._buttons.append(self._ics_btn)
 
-        # --------------------------------------------------------------
-        # 卡片 3：到点自动预约队列（方案 B：提前 3 分钟检活 + 到点单次预约）
-        # --------------------------------------------------------------
-        sched_card = Card(
-            self,
-            p,
-            title="到点自动预约队列（方案 B）",
-            subtitle="仅针对你亲自确认时间不冲突的讲座：开放前 3 分钟静默检活 SEP 会话，到点温和执行单次报名（遇验证码自动暂停交由你手动完成）。",
-        )
-        sched_card.pack(fill="x")
-        self._cards.append(sched_card)
-
-        self._sched_body = sched_card.body
-        self._sched_empty = tk.Label(
-            self._sched_body,
-            text="暂无待定时预约讲座。在上方选中「待开放」讲座并点击「设为到点自动预约」即可加入（需保持本工具运行）。",
+        self._summary_label = tk.Label(
+            bottom_bar,
+            text="",
             font=FONTS["small"],
             fg=p.ink_muted,
-            bg=p.surface,
-            anchor="w",
+            bg=p.bg,
+            anchor="e",
         )
-        self._sched_empty.pack(fill="x")
-        self._labels_muted.append(self._sched_empty)
+        self._summary_label.pack(side="right", fill="x", expand=True)
+        self._labels_muted.append(self._summary_label)
 
         self.apply_theme(p)
-        self._update_stats_banner()
+        self._update_meta_strip()
         self._rebuild_topic_options()
+        self._recompute_conflicts()
         self._render_table()
-        self._render_schedule_rows()
-        self._sync_selection_buttons()
 
         self.bind("<Destroy>", self._on_destroy)
         self._tick_job = self.after(1000, self._scheduler_tick)
 
-    def _add_labeled_combo(
+    def _add_combo(
         self,
         parent: tk.Frame,
         label_text: str,
@@ -424,7 +399,7 @@ class LectureAssistantPanel(ToolPanel):
     ) -> ttk.Combobox:
         p = self.ctx.palette
         lbl = tk.Label(parent, text=label_text, font=FONTS["small"], fg=p.ink_secondary, bg=p.surface)
-        lbl.pack(side="left", padx=(0, 5))
+        lbl.pack(side="left", padx=(0, 4))
         self._labels_secondary.append(lbl)
 
         combo = ttk.Combobox(
@@ -435,18 +410,40 @@ class LectureAssistantPanel(ToolPanel):
             state="readonly",
             font=FONTS["small"],
         )
-        combo.pack(side="left", padx=(0, 12))
+        combo.pack(side="left", padx=(0, 10))
         combo.bind("<<ComboboxSelected>>", lambda _e: on_change())
         return combo
 
+    def _add_checkbox(
+        self,
+        parent: tk.Frame,
+        text: str,
+        var: tk.BooleanVar,
+        save: bool = True,
+    ) -> tk.Checkbutton:
+        cb = tk.Checkbutton(
+            parent,
+            text=text,
+            variable=var,
+            command=self._apply_filter_and_save if save else self._render_table,
+            font=FONTS["small"],
+            cursor="hand2",
+        )
+        cb.pack(side="left", padx=(0, 10))
+        self._checkbuttons.append(cb)
+        return cb
+
     # ------------------------------------------------------------------
-    # 筛选与渲染
+    # 状态映射、课表冲突（软规则）与表格渲染
     # ------------------------------------------------------------------
+    def _scheduled_map(self) -> dict[str, ScheduledReservation]:
+        return {s.uid: s for s in self._snapshot.scheduled}
+
     def _category_key(self) -> str:
         val = self._cat_var.get()
-        if val == "科学前沿讲座":
+        if "前沿" in val:
             return "frontier"
-        if val == "人文讲座":
+        if "人文" in val:
             return "humanities"
         return "all"
 
@@ -473,11 +470,12 @@ class LectureAssistantPanel(ToolPanel):
                 "keywords": self._kw_var.get().strip(),
                 "exclude_keywords": self._exc_var.get().strip(),
                 "hide_closed": bool(self._hide_closed_var.get()),
+                "hide_conflicts": bool(self._hide_conflict_var.get()),
                 "only_reservable": bool(self._only_res_var.get()),
             },
         )
 
-    def _on_category_or_filter_changed(self) -> None:
+    def _on_category_changed(self) -> None:
         self._rebuild_topic_options()
         self._apply_filter_and_save()
 
@@ -492,15 +490,76 @@ class LectureAssistantPanel(ToolPanel):
         if self._topic_var.get() not in values:
             self._topic_var.set("全部专题")
 
-    def _update_stats_banner(self) -> None:
+    def _recompute_conflicts(self) -> None:
+        self._conflicts_by_uid.clear()
+        if not self._schedule.slots:
+            return
+        for item in self._snapshot.lectures:
+            hits = detect_lecture_conflicts(item.lecture_time, self._schedule)
+            if hits:
+                self._conflicts_by_uid[item.uid] = hits
+
+    def _update_meta_strip(self) -> None:
         parts: list[str] = []
-        if self._snapshot.frontier_stat:
-            parts.append(f"前沿：{self._snapshot.frontier_stat}")
-        if self._snapshot.humanities_stat:
-            parts.append(f"人文：{self._snapshot.humanities_stat}")
-        if self._snapshot.last_refresh:
-            parts.append(f"更新于 {self._snapshot.last_refresh[5:16]}")
-        self._stat_label.configure(text="  |  ".join(parts) if parts else "尚未拉取讲座数据")
+        f_cnt = _extract_valid_count(self._snapshot.frontier_stat)
+        h_cnt = _extract_valid_count(self._snapshot.humanities_stat)
+        if f_cnt:
+            parts.append(f"前沿 {f_cnt}次")
+        if h_cnt:
+            parts.append(f"人文 {h_cnt}次")
+        if self._schedule.course_count > 0:
+            parts.append(f"课表 {self._schedule.course_count}门")
+        else:
+            parts.append("未同步课表")
+        self._meta_label.configure(text=" · ".join(parts))
+
+        sched_cnt = len(self._snapshot.scheduled)
+        self._sched_cb.configure(text=f"仅已定时 ({sched_cnt})" if sched_cnt else "仅已定时")
+
+    def _status_cell_text(
+        self,
+        item: LectureItem,
+        sched: ScheduledReservation | None,
+        conflicts: list[str],
+        now: datetime,
+    ) -> str:
+        if sched is not None:
+            dt = parse_trigger_datetime(sched.trigger_at)
+            if sched.state in ("waiting", "prechecked") and dt is not None:
+                prefix = "已检活" if sched.state == "prechecked" else "定时"
+                base = f"{prefix} {_format_short_countdown((dt - now).total_seconds())}"
+            elif sched.state == "running":
+                base = "预约中..."
+            elif sched.state == "done":
+                base = "已预约"
+            elif sched.state == "needs_manual":
+                base = "需手动确认"
+            else:
+                base = "定时未成功"
+        else:
+            base = item.status_text
+
+        if conflicts:
+            return f"{base} · 冲突"
+        return base
+
+    def _row_tag(
+        self,
+        item: LectureItem,
+        sched: ScheduledReservation | None,
+        conflicts: list[str],
+    ) -> str:
+        if sched is not None:
+            if sched.state == "done":
+                return "open"
+            if sched.state in ("waiting", "prechecked", "running"):
+                return "scheduled"
+            return "conflict"
+        if conflicts:
+            return "conflict"
+        if item.is_new and item.status_kind in ("open", "upcoming", "exempt"):
+            return f"{item.status_kind}_new"
+        return item.status_kind
 
     def _sort_by(self, col_id: str) -> None:
         if self._sort_col == col_id:
@@ -511,8 +570,26 @@ class LectureAssistantPanel(ToolPanel):
         self._render_table()
 
     def _render_table(self) -> None:
+        prev_selected = self._selected_item()
+        prev_uid = prev_selected.uid if prev_selected else ""
+
         flt = self._build_filter()
         items = filter_lectures(self._snapshot.lectures, flt)
+        sched_map = self._scheduled_map()
+
+        if self._only_sched_var.get():
+            items = [x for x in items if x.uid in sched_map]
+
+        hide_conflicts = bool(self._hide_conflict_var.get())
+        hidden_conflict_count = 0
+        if hide_conflicts:
+            kept: list[LectureItem] = []
+            for x in items:
+                if x.uid in self._conflicts_by_uid:
+                    hidden_conflict_count += 1
+                else:
+                    kept.append(x)
+            items = kept
 
         if self._sort_col:
             key_attr = "status_text" if self._sort_col == "status" else self._sort_col
@@ -522,18 +599,26 @@ class LectureAssistantPanel(ToolPanel):
                 reverse=self._sort_reverse,
             )
 
-        self._filtered_items = items
         self._item_by_iid.clear()
+        self._iid_by_uid.clear()
         for child in self._tree.get_children():
             self._tree.delete(child)
 
+        now = datetime.now()
+        restore_iid = ""
         for idx, item in enumerate(items):
             iid = f"lec_{idx}_{item.uid}"
             self._item_by_iid[iid] = item
+            self._iid_by_uid[item.uid] = iid
+            if item.uid == prev_uid:
+                restore_iid = iid
+
+            sched = sched_map.get(item.uid)
+            conflicts = self._conflicts_by_uid.get(item.uid) or []
             title_display = f"★ {item.title}" if item.is_new else item.title
-            tag = item.status_kind
-            if item.is_new and tag in ("open", "upcoming", "exempt"):
-                tag = f"{tag}_new"
+            status_display = self._status_cell_text(item, sched, conflicts, now)
+            tag = self._row_tag(item, sched, conflicts)
+
             self._tree.insert(
                 "",
                 "end",
@@ -547,24 +632,44 @@ class LectureAssistantPanel(ToolPanel):
                     item.audience,
                     item.speaker,
                     item.department,
-                    item.status_text,
+                    status_display,
                 ),
                 tags=(tag,),
             )
 
-        total_all = len(self._snapshot.lectures)
-        open_cnt = sum(1 for x in items if x.status_kind == "open")
-        upcoming_cnt = sum(1 for x in items if x.status_kind == "upcoming")
-        new_cnt = sum(1 for x in items if x.is_new)
-        if total_all == 0:
-            self._count_label.configure(text="暂无数据，请点击上方「刷新讲座列表」。")
-        else:
-            summary = f"筛选显示 {len(items)} / {total_all} 场（可报名 {open_cnt} 场 · 待开放 {upcoming_cnt} 场"
-            if new_cnt > 0:
-                summary += f" · 本次新增 {new_cnt} 场"
-            summary += "）"
-            self._count_label.configure(text=summary)
+        if restore_iid:
+            self._tree.selection_set(restore_iid)
+
+        self._update_meta_strip()
+        self._update_bottom_summary(len(items), hidden_conflict_count)
         self._sync_selection_buttons()
+
+    def _update_bottom_summary(self, shown_count: int, hidden_conflict_count: int) -> None:
+        item = self._selected_item()
+        if item is not None:
+            conflicts = self._conflicts_by_uid.get(item.uid) or []
+            sched = self._scheduled_map().get(item.uid)
+            hints: list[str] = []
+            if conflicts:
+                hints.append(f"与课表冲突：{' / '.join(conflicts[:2])}")
+            if sched is not None:
+                hints.append(f"定时 {sched.trigger_at}（{sched.note}）")
+            if hints:
+                self._summary_label.configure(text="  |  ".join(hints))
+                return
+
+        total = len(self._snapshot.lectures)
+        if total == 0:
+            self._summary_label.configure(text="点击「刷新讲座」获取列表")
+            return
+        parts = [f"显示 {shown_count} / {total}"]
+        if hidden_conflict_count > 0:
+            parts.append(f"已隐藏冲突 {hidden_conflict_count}")
+        elif self._conflicts_by_uid:
+            parts.append(f"冲突 {len(self._conflicts_by_uid)}")
+        if self._snapshot.scheduled:
+            parts.append(f"已定时 {len(self._snapshot.scheduled)}")
+        self._summary_label.configure(text=" · ".join(parts))
 
     def _selected_item(self) -> LectureItem | None:
         sel = self._tree.selection()
@@ -576,17 +681,26 @@ class LectureAssistantPanel(ToolPanel):
         busy = self.ctx.runner.is_running
         item = self._selected_item()
         has_sel = item is not None
+        sched = self._scheduled_map().get(item.uid) if item else None
+
         self._detail_btn.set_enabled(has_sel and not busy and bool(item and item.detail_url))
+        # 软规则：即使存在课表冲突，也不禁止预约！
         self._reserve_now_btn.set_enabled(
             has_sel and not busy and bool(item and item.status_kind == "open")
         )
-        self._schedule_btn.set_enabled(
-            has_sel and bool(item and item.status_kind in ("upcoming", "open", "unknown"))
-        )
+        if sched is not None:
+            self._schedule_btn.set_text("取消定时")
+            self._schedule_btn.set_enabled(True)
+        else:
+            self._schedule_btn.set_text("到点预约")
+            self._schedule_btn.set_enabled(
+                has_sel and bool(item and item.status_kind in ("upcoming", "open", "unknown"))
+            )
         self._ics_btn.set_enabled(has_sel)
+        self._update_bottom_summary(len(self._item_by_iid), 0)
 
     # ------------------------------------------------------------------
-    # 核心任务：刷新、查详情、立即预约、导出 ICS
+    # 核心任务：刷新讲座、同步课表、查看详情、立即预约、导出日历
     # ------------------------------------------------------------------
     def _refresh_lectures(self) -> None:
         self._save_filter_prefs()
@@ -614,7 +728,6 @@ class LectureAssistantPanel(ToolPanel):
         def _done(ok: bool, result: object, _err: str | None) -> None:
             if not ok or not isinstance(result, LectureFetchBundle):
                 return
-            # 若仅刷新了单一类别，保留另一类别的缓存，避免数据丢失
             merged_list = list(result.lectures)
             if cat != "all":
                 other = [x for x in self._snapshot.lectures if x.category != cat]
@@ -626,22 +739,45 @@ class LectureAssistantPanel(ToolPanel):
                 humanities_stat=result.humanities_stat,
             )
             self._snapshot = snapshot
-            self._update_stats_banner()
+            self._recompute_conflicts()
             self._rebuild_topic_options()
             self._render_table()
-            msg = f"讲座列表刷新完成：共 {len(result.lectures)} 场"
+            msg = f"讲座已刷新：{len(result.lectures)} 场"
             if new_count > 0:
-                msg += f"，发现 {new_count} 场新发布讲座（已标 ★）。"
+                msg += f"（新增 {new_count} 场）"
             self.ctx.log_local(msg, "success")
 
-        self.ctx.run_task("刷新教务系统讲座列表", _job, on_done=_done)
+        self.ctx.run_task("刷新讲座列表", _job, on_done=_done)
+
+    def _sync_schedule(self) -> None:
+        def _job(handle: TaskHandle) -> TermSchedule:
+            with self.ctx.create_session(handle) as session:
+                driver = LectureDriver(
+                    session=session,
+                    handle=handle,
+                    headless_first=self.ctx.headless_default,
+                )
+                return driver.fetch_current_term_schedule(
+                    existing_term_start_date=self._schedule.term_start_date
+                )
+
+        def _done(ok: bool, result: object, _err: str | None) -> None:
+            if not ok or not isinstance(result, TermSchedule):
+                return
+            self._schedule = result
+            self._schedule_store.save(result)
+            self._recompute_conflicts()
+            self._render_table()
+            self.ctx.log_local(
+                f"课表已同步：{result.term_name or '当前学期'}共 {result.course_count} 门课（{len(result.slots)} 个时段）。",
+                "success",
+            )
+
+        self.ctx.run_task("同步本学期课表", _job, on_done=_done)
 
     def _view_selected_detail(self) -> None:
         item = self._selected_item()
-        if item is None or not item.detail_url:
-            return
-        if self.ctx.runner.is_running:
-            self.ctx.log_local("当前已有任务运行，请稍后再查看详情。", "warn")
+        if item is None or not item.detail_url or self.ctx.runner.is_running:
             return
 
         def _job(handle: TaskHandle) -> dict[str, str]:
@@ -657,13 +793,13 @@ class LectureAssistantPanel(ToolPanel):
             if ok and isinstance(result, dict):
                 self._open_detail_dialog(item, result)
 
-        self.ctx.run_task(f"查看讲座详情 · {item.title[:16]}", _job, on_done=_done)
+        self.ctx.run_task(f"讲座详情 · {item.title[:16]}", _job, on_done=_done)
 
     def _open_detail_dialog(self, item: LectureItem, detail: dict[str, str]) -> None:
         p = self.ctx.palette
         win = tk.Toplevel(self)
-        win.title(f"讲座详情 · {item.title}")
-        win.geometry("640x520")
+        win.title(item.title)
+        win.geometry("620x500")
         win.configure(bg=p.bg)
         win.transient(self.winfo_toplevel())
 
@@ -677,15 +813,19 @@ class LectureAssistantPanel(ToolPanel):
             fg=p.ink,
             bg=p.bg,
             anchor="w",
-            wraplength=580,
+            wraplength=560,
             justify="left",
         ).pack(fill="x", pady=(0, 4))
 
+        meta = f"{item.topic}  ·  {item.status_text}"
+        conflicts = self._conflicts_by_uid.get(item.uid) or []
+        if conflicts:
+            meta += f"  ·  可能与「{'、'.join(conflicts)}」冲突"
         tk.Label(
             wrap,
-            text=f"{item.category_label}  ·  专题：{item.topic}  ·  状态：{item.status_text}",
+            text=meta,
             font=FONTS["small"],
-            fg=p.ink_secondary,
+            fg=p.warn if conflicts else p.ink_secondary,
             bg=p.bg,
             anchor="w",
         ).pack(fill="x", pady=(0, 12))
@@ -725,52 +865,42 @@ class LectureAssistantPanel(ToolPanel):
             if k not in shown and v:
                 lines.append(f"【{k}】\n{v}\n")
         if item.reserve_start:
-            lines.append(f"【开放预约时间】\n{item.reserve_start} ~ {item.reserve_end}\n")
+            lines.append(f"【预约时间】\n{item.reserve_start} ~ {item.reserve_end}\n")
 
-        text_box.insert("1.0", "\n".join(lines).strip() or "未提取到详情字段。")
+        text_box.insert("1.0", "\n".join(lines).strip() or "暂无详情。")
         text_box.configure(state="disabled")
 
         btn_bar = tk.Frame(wrap, bg=p.bg)
         btn_bar.pack(fill="x")
-
         FlatButton(
             btn_bar,
             p,
-            text="在 Edge 中打开详情页",
+            text="在 Edge 打开",
             command=lambda: self._open_url_in_edge(item.title, item.detail_url),
             variant="secondary",
-        ).pack(side="left", padx=(0, 10))
-
-        FlatButton(
-            btn_bar,
-            p,
-            text="关闭",
-            command=win.destroy,
-            variant="ghost",
-        ).pack(side="right")
+        ).pack(side="left")
+        FlatButton(btn_bar, p, text="关闭", command=win.destroy, variant="ghost").pack(side="right")
 
     def _open_url_in_edge(self, title: str, url: str) -> None:
         def _job(handle: TaskHandle) -> None:
             with self.ctx.create_session(handle) as session:
-                session.open_interactive_window(
-                    urls=[url],
-                    status_hint=f"已打开《{title}》详情页，查看完关闭浏览器即可。",
-                )
+                session.open_interactive_window(urls=[url], status_hint=f"查看《{title}》")
 
-        self.ctx.run_task(f"打开详情 · {title[:16]}", _job)
+        self.ctx.run_task(f"打开详情 · {title[:14]}", _job)
 
     def _reserve_selected_now(self) -> None:
         item = self._selected_item()
         if item is None:
             return
+        conflicts = self._conflicts_by_uid.get(item.uid) or []
+        conflict_note = (
+            f"\n注意：检测到可能与本学期课程「{'、'.join(conflicts)}」时间重叠（仍可正常预约）。\n"
+            if conflicts
+            else ""
+        )
         confirmed = messagebox.askyesno(
-            "确认单次预约讲座",
-            f"即将通过可见 Edge 窗口为以下讲座执行单次报名：\n\n"
-            f"专题：{item.topic}\n"
-            f"名称：{item.title}\n"
-            f"时间：{item.lecture_time}\n"
-            f"地点：{item.location}\n\n"
-            f"请确认该时间与你的个人课表不冲突，且确实计划前往听讲。\n是否继续？",
+            "确认预约",
+            f"名称：{item.title}\n时间：{item.lecture_time}\n地点：{item.location}{conflict_note}\n确定执行预约？",
         )
         if not confirmed:
             return
@@ -794,29 +924,30 @@ class LectureAssistantPanel(ToolPanel):
                 else:
                     messagebox.showwarning("预约提示", f"《{item.title}》\n\n{result.message}")
 
-        self.ctx.run_task(f"单次预约 · {item.title[:16]}", _job, on_done=_done)
+        self.ctx.run_task(f"预约 · {item.title[:16]}", _job, on_done=_done)
 
     def _export_selected_ics(self) -> None:
         item = self._selected_item()
         if item is None:
             return
-        ics_content = build_lecture_ics(item)
-        filename = f"讲座_{_safe_filename(item.title)}.ics"
-        out_path = self.ctx.export_dir / filename
-        out_path.write_text(ics_content, encoding="utf-8")
-        self.ctx.log_local(f"已导出日历文件：{out_path}", "success")
-        if messagebox.askyesno(
-            "日历导出成功",
-            f"已保存到：\n{out_path}\n\n是否立即打开导出目录（双击 .ics 可导入系统日历）？",
-        ):
+        out_path = self.ctx.export_dir / f"讲座_{_safe_filename(item.title)}.ics"
+        out_path.write_text(build_lecture_ics(item), encoding="utf-8")
+        self.ctx.log_local(f"已导出日历：{out_path}", "success")
+        if messagebox.askyesno("已导出", f"{out_path}\n\n是否打开所在文件夹？"):
             self.ctx.open_path_in_explorer(self.ctx.export_dir)
 
     # ------------------------------------------------------------------
-    # 方案 B：到点自动预约队列与定时器
+    # 行内整合：到点预约 / 取消定时与后台滴答
     # ------------------------------------------------------------------
-    def _schedule_selected_lecture(self) -> None:
+    def _toggle_schedule_selected(self) -> None:
         item = self._selected_item()
         if item is None:
+            return
+        if item.uid in self._scheduled_map():
+            self._snapshot.scheduled = [s for s in self._snapshot.scheduled if s.uid != item.uid]
+            self._store.save(self._snapshot)
+            self._render_table()
+            self.ctx.log_local(f"已取消定时预约：《{item.title}》", "info")
             return
 
         default_time = (
@@ -829,14 +960,14 @@ class LectureAssistantPanel(ToolPanel):
     def _open_schedule_dialog(self, item: LectureItem, default_time: str) -> None:
         p = self.ctx.palette
         win = tk.Toplevel(self)
-        win.title("添加到点自动预约（方案 B）")
-        win.geometry("500x310")
+        win.title("到点自动预约")
+        win.geometry("460x245")
         win.configure(bg=p.bg)
         win.transient(self.winfo_toplevel())
         win.grab_set()
 
         wrap = tk.Frame(win, bg=p.bg)
-        wrap.pack(fill="both", expand=True, padx=22, pady=18)
+        wrap.pack(fill="both", expand=True, padx=20, pady=16)
 
         tk.Label(
             wrap,
@@ -845,28 +976,32 @@ class LectureAssistantPanel(ToolPanel):
             fg=p.ink,
             bg=p.bg,
             anchor="w",
-            wraplength=440,
+            wraplength=410,
             justify="left",
-        ).pack(fill="x", pady=(0, 6))
+        ).pack(fill="x", pady=(0, 4))
+
+        conflicts = self._conflicts_by_uid.get(item.uid) or []
+        sub = f"{item.lecture_time}  ·  {item.location}"
+        if conflicts:
+            sub += f"\n提示：与「{'、'.join(conflicts)}」时间可能重叠"
+        tk.Label(
+            wrap,
+            text=sub,
+            font=FONTS["small"],
+            fg=p.warn if conflicts else p.ink_secondary,
+            bg=p.bg,
+            anchor="w",
+            justify="left",
+        ).pack(fill="x", pady=(0, 12))
 
         tk.Label(
             wrap,
-            text=f"讲座时间：{item.lecture_time}\n讲座地点：{item.location}",
+            text="触发时间（YYYY-MM-DD HH:MM:SS）",
             font=FONTS["small"],
             fg=p.ink_secondary,
             bg=p.bg,
             anchor="w",
-            justify="left",
-        ).pack(fill="x", pady=(0, 14))
-
-        tk.Label(
-            wrap,
-            text="开放预约触发时间（格式 YYYY-MM-DD HH:MM:SS，已自动识别）：",
-            font=FONTS["small"],
-            fg=p.ink,
-            bg=p.bg,
-            anchor="w",
-        ).pack(fill="x", pady=(0, 5))
+        ).pack(fill="x", pady=(0, 4))
 
         time_var = tk.StringVar(value=default_time)
         entry = tk.Entry(
@@ -882,18 +1017,7 @@ class LectureAssistantPanel(ToolPanel):
             highlightcolor=p.accent,
             bd=5,
         )
-        entry.pack(fill="x", pady=(0, 12))
-
-        tk.Label(
-            wrap,
-            text="说明：软件将在到点前 3 分钟自动静默检活 SEP 会话；到点后温和执行单次报名（不连刷，若遇验证码会立刻弹窗交由你手动完成）。期间请保持电脑不休眠且工具箱开启。",
-            font=FONTS["caption"],
-            fg=p.ink_muted,
-            bg=p.bg,
-            wraplength=450,
-            justify="left",
-            anchor="w",
-        ).pack(fill="x", pady=(0, 16))
+        entry.pack(fill="x", pady=(0, 14))
 
         btn_bar = tk.Frame(wrap, bg=p.bg)
         btn_bar.pack(fill="x")
@@ -901,16 +1025,11 @@ class LectureAssistantPanel(ToolPanel):
         def _confirm() -> None:
             dt = parse_trigger_datetime(time_var.get())
             if dt is None:
-                messagebox.showerror(
-                    "时间格式错误", "请使用 YYYY-MM-DD HH:MM:SS 或 YYYY-MM-DD HH:MM 格式。", parent=win
-                )
+                messagebox.showerror("格式错误", "请使用 YYYY-MM-DD HH:MM:SS 格式。", parent=win)
                 return
             if dt <= datetime.now():
-                messagebox.showwarning(
-                    "时间已过", "设定的触发时间早于当前时间；若已开放预约请直接点击「立即预约」。", parent=win
-                )
+                messagebox.showwarning("时间已过", "触发时间需晚于当前时间。", parent=win)
                 return
-
             trigger_str = dt.strftime("%Y-%m-%d %H:%M:%S")
             new_sched = ScheduledReservation(
                 uid=item.uid,
@@ -925,113 +1044,19 @@ class LectureAssistantPanel(ToolPanel):
                 page_num=item.page_num,
                 trigger_at=trigger_str,
                 state="waiting",
-                note="等待提前检活与到点执行",
+                note="待触发",
             )
-            self._snapshot.scheduled = [
-                s for s in self._snapshot.scheduled if s.uid != item.uid
-            ]
+            self._snapshot.scheduled = [s for s in self._snapshot.scheduled if s.uid != item.uid]
             self._snapshot.scheduled.append(new_sched)
             self._store.save(self._snapshot)
-            self._render_schedule_rows()
-            self.ctx.log_local(
-                f"已添加到点预约计划：《{item.title}》（目标时间 {trigger_str}）。",
-                "success",
-            )
+            self._render_table()
+            self.ctx.log_local(f"已设定到点预约：《{item.title}》({trigger_str})", "success")
             win.destroy()
 
-        FlatButton(btn_bar, p, text="加入定时预约队列", command=_confirm, variant="primary").pack(
-            side="left", padx=(0, 10)
+        FlatButton(btn_bar, p, text="确定", command=_confirm, variant="primary").pack(
+            side="left", padx=(0, 8)
         )
         FlatButton(btn_bar, p, text="取消", command=win.destroy, variant="ghost").pack(side="left")
-
-    def _remove_scheduled(self, uid: str) -> None:
-        self._snapshot.scheduled = [s for s in self._snapshot.scheduled if s.uid != uid]
-        self._store.save(self._snapshot)
-        self._render_schedule_rows()
-        self.ctx.log_local("已取消该场讲座的到点预约计划。", "info")
-
-    def _render_schedule_rows(self) -> None:
-        for row, _left, _t, _d, _pill, _btn in self._sched_rows.values():
-            row.destroy()
-        self._sched_rows.clear()
-
-        if not self._snapshot.scheduled:
-            self._sched_empty.pack(fill="x")
-            return
-
-        self._sched_empty.pack_forget()
-        p = self.ctx.palette
-        now = datetime.now()
-
-        for sched in self._snapshot.scheduled:
-            row = tk.Frame(
-                self._sched_body,
-                bg=p.surface,
-                highlightthickness=1,
-                highlightbackground=p.border,
-            )
-            row.pack(fill="x", pady=(0, 8))
-
-            left = tk.Frame(row, bg=p.surface)
-            left.pack(side="left", fill="x", expand=True, padx=12, pady=9)
-
-            title_lbl = tk.Label(
-                left,
-                text=f"{sched.title}  （讲座时间：{sched.lecture_time}）",
-                font=FONTS["body_bold"],
-                fg=p.ink,
-                bg=p.surface,
-                anchor="w",
-            )
-            title_lbl.pack(fill="x")
-
-            detail_lbl = tk.Label(
-                left,
-                text=self._sched_detail_text(sched, now),
-                font=FONTS["small"],
-                fg=p.ink_secondary,
-                bg=p.surface,
-                anchor="w",
-            )
-            detail_lbl.pack(fill="x", pady=(2, 0))
-
-            rm_btn = FlatButton(
-                row,
-                p,
-                text="移除",
-                command=lambda u=sched.uid: self._remove_scheduled(u),
-                variant="ghost",
-                padx=8,
-                pady=4,
-                font=FONTS["small"],
-            )
-            rm_btn.pack(side="right", padx=(6, 10))
-
-            pill_text, pill_tone = self._sched_pill_state(sched.state)
-            pill = StatusPill(row, p, text=pill_text, tone=pill_tone)
-            pill.pack(side="right", padx=(8, 0))
-
-            self._sched_rows[sched.uid] = (row, left, title_lbl, detail_lbl, pill, rm_btn)
-
-    @staticmethod
-    def _sched_pill_state(state: str) -> tuple[str, str]:
-        mapping = {
-            "waiting": ("等待中", "neutral"),
-            "prechecked": ("已检活", "success"),
-            "running": ("预约中", "warn"),
-            "done": ("已完成", "success"),
-            "needs_manual": ("需手动", "warn"),
-            "failed": ("未成功", "danger"),
-        }
-        return mapping.get(state, ("等待中", "neutral"))
-
-    @staticmethod
-    def _sched_detail_text(sched: ScheduledReservation, now: datetime) -> str:
-        dt = parse_trigger_datetime(sched.trigger_at)
-        if sched.state in ("waiting", "prechecked") and dt is not None:
-            cd = _format_countdown((dt - now).total_seconds())
-            return f"开放触发：{sched.trigger_at}（{cd}）  ·  {sched.note}"
-        return f"开放触发：{sched.trigger_at}  ·  {sched.note or sched.state}"
 
     def _scheduler_tick(self) -> None:
         self._tick_job = None
@@ -1040,14 +1065,15 @@ class LectureAssistantPanel(ToolPanel):
 
         now = datetime.now()
         busy = self.ctx.runner.is_running
+        changed = False
 
         for sched in list(self._snapshot.scheduled):
-            # 实时刷新倒计时文字
-            if sched.uid in self._sched_rows:
-                _row, _left, _t, detail_lbl, pill, _btn = self._sched_rows[sched.uid]
-                detail_lbl.configure(text=self._sched_detail_text(sched, now))
-                pt, p_tone = self._sched_pill_state(sched.state)
-                pill.set_state(pt, p_tone)
+            iid = self._iid_by_uid.get(sched.uid)
+            if iid and self._tree.exists(iid):
+                item = self._item_by_iid.get(iid)
+                if item is not None:
+                    conflicts = self._conflicts_by_uid.get(item.uid) or []
+                    self._tree.set(iid, "status", self._status_cell_text(item, sched, conflicts, now))
 
             if busy or self._in_flight_sched_uid:
                 continue
@@ -1057,27 +1083,28 @@ class LectureAssistantPanel(ToolPanel):
                 continue
             remain = (dt - now).total_seconds()
 
-            # 1. 提前 3 分钟（180s ~ 15s）静默检活 SEP + jwxk 会话
             if sched.state == "waiting" and 15 < remain <= 180:
                 self._trigger_precheck(sched)
                 break
 
-            # 2. 到点触发（到达时间点后 0 ~ 120 秒内，温和执行单次报名）
             if sched.state in ("waiting", "prechecked") and -120 <= remain <= 1:
                 self._trigger_scheduled_reservation(sched)
                 break
 
-            # 3. 超过触发窗口太久（例如电脑休眠错过了）则标明原因，不再瞎点
             if sched.state in ("waiting", "prechecked") and remain < -120:
                 sched.state = "failed"
-                sched.note = "已错过预定触发时间（可能期间电脑休眠或工具未打开）"
-                self._store.save(self._snapshot)
+                sched.note = "已过触发时间"
+                changed = True
+
+        if changed:
+            self._store.save(self._snapshot)
+            self._render_table()
 
         self._tick_job = self.after(1000, self._scheduler_tick)
 
     def _trigger_precheck(self, sched: ScheduledReservation) -> None:
         self._in_flight_sched_uid = sched.uid
-        sched.note = "正在提前静默检活 SEP 会话..."
+        sched.note = "检活中"
 
         def _job(handle: TaskHandle) -> tuple[bool, str]:
             with self.ctx.create_session(handle) as session:
@@ -1088,33 +1115,31 @@ class LectureAssistantPanel(ToolPanel):
             self._in_flight_sched_uid = ""
             if ok and isinstance(result, tuple) and len(result) == 2:
                 alive, msg = bool(result[0]), str(result[1])
+                sched.state = "prechecked"
                 if alive:
-                    sched.state = "prechecked"
-                    sched.note = "已检活通过，等待到点单次预约"
-                    self.ctx.log_local(f"前置检活通过：《{sched.title}》将在 {sched.trigger_at} 自动单次预约。", "success")
+                    sched.note = "会话有效"
                 else:
-                    sched.state = "prechecked"
-                    sched.note = "登录态已过期！请尽快点右上角「Edge 登录」续期"
-                    self.ctx.log_local(f"前置检活告警（{sched.title}）：{msg}", "warn")
+                    sched.note = "会话过期，请登录"
+                    self.ctx.log_local(f"前置检活提醒（{sched.title}）：{msg}", "warn")
                     messagebox.showwarning(
-                        "定时预约前置提醒",
-                        f"距离《{sched.title}》开放预约不到 3 分钟，但检测到 SEP 登录态已过期！\n\n请立即点击右上角「Edge 登录」完成登录。",
+                        "需要续期登录",
+                        f"《{sched.title}》即将开放预约，但 SEP 会话已过期，请立即点击右上角「Edge 登录」。",
                     )
             else:
                 sched.state = "prechecked"
-                sched.note = "前置检活异常，到点仍将尝试弹出窗口"
+                sched.note = "待触发"
             self._store.save(self._snapshot)
-            self._render_schedule_rows()
+            self._render_table()
 
-        if not self.ctx.run_task(f"定时预约前置检活 · {sched.title[:14]}", _job, on_done=_done):
+        if not self.ctx.run_task(f"会话检活 · {sched.title[:14]}", _job, on_done=_done):
             self._in_flight_sched_uid = ""
 
     def _trigger_scheduled_reservation(self, sched: ScheduledReservation) -> None:
         self._in_flight_sched_uid = sched.uid
         sched.state = "running"
-        sched.note = "已到达开放时间，正在执行单次预约..."
+        sched.note = "预约中"
         self._store.save(self._snapshot)
-        self._render_schedule_rows()
+        self._render_table()
 
         def _job(handle: TaskHandle) -> ReservationResult:
             with self.ctx.create_session(handle) as session:
@@ -1136,7 +1161,7 @@ class LectureAssistantPanel(ToolPanel):
                 elif result.status == "needs_manual":
                     sched.state = "needs_manual"
                     sched.note = result.message
-                    self.ctx.log_local(f"到点预约转人工：《{sched.title}》— {result.message}", "warn")
+                    self.ctx.log_local(f"需手动完成：《{sched.title}》— {result.message}", "warn")
                 else:
                     sched.state = "failed"
                     sched.note = result.message
@@ -1145,9 +1170,9 @@ class LectureAssistantPanel(ToolPanel):
                 sched.state = "failed"
                 sched.note = err or "执行出错"
             self._store.save(self._snapshot)
-            self._render_schedule_rows()
+            self._render_table()
 
-        if not self.ctx.run_task(f"到点单次预约 · {sched.title[:14]}", _job, on_done=_done):
+        if not self.ctx.run_task(f"到点预约 · {sched.title[:14]}", _job, on_done=_done):
             self._in_flight_sched_uid = ""
 
     def _on_destroy(self, _event: tk.Event) -> None:
@@ -1164,22 +1189,32 @@ class LectureAssistantPanel(ToolPanel):
         self._sync_selection_buttons()
 
     # ------------------------------------------------------------------
-    # 护眼主题实时适配
+    # 护眼主题适配
     # ------------------------------------------------------------------
     def apply_theme(self, palette: ThemePalette) -> None:
         super().apply_theme(palette)
-        for card in self._cards:
-            card.apply_theme(palette)
-        for btn in self._buttons:
-            btn.apply_theme(palette)
+        self._toolbar.configure(
+            bg=palette.surface,
+            highlightbackground=palette.border,
+            highlightcolor=palette.border,
+        )
+        self._tree_wrap.configure(
+            bg=palette.surface,
+            highlightbackground=palette.border,
+            highlightcolor=palette.border,
+        )
         for frame in self._surface_frames:
             frame.configure(bg=palette.surface)
-        for lbl in self._labels_primary:
-            lbl.configure(fg=palette.ink, bg=palette.surface)
+        for frame in self._bg_frames:
+            frame.configure(bg=palette.bg)
+        for btn in self._buttons:
+            btn.apply_theme(palette)
         for lbl in self._labels_secondary:
-            lbl.configure(fg=palette.ink_secondary, bg=palette.surface)
+            bg = palette.bg if lbl.master in self._bg_frames else palette.surface
+            lbl.configure(fg=palette.ink_secondary, bg=bg)
         for lbl in self._labels_muted:
-            lbl.configure(fg=palette.ink_muted, bg=palette.surface)
+            bg = palette.bg if lbl.master in self._bg_frames else palette.surface
+            lbl.configure(fg=palette.ink_muted, bg=bg)
         for entry in self._entries:
             entry.configure(
                 bg=palette.surface_subtle,
@@ -1197,13 +1232,6 @@ class LectureAssistantPanel(ToolPanel):
                 selectcolor=palette.surface_subtle,
             )
 
-        self._tree_wrap.configure(
-            bg=palette.surface,
-            highlightbackground=palette.border,
-            highlightcolor=palette.border,
-        )
-
-        # 主题化 Treeview 表格与 Combobox
         style = ttk.Style()
         try:
             style.theme_use("clam")
@@ -1216,7 +1244,7 @@ class LectureAssistantPanel(ToolPanel):
             foreground=palette.ink,
             bordercolor=palette.border_strong,
             arrowcolor=palette.ink_secondary,
-            padding=4,
+            padding=3,
         )
         style.map(
             "TCombobox",
@@ -1231,7 +1259,7 @@ class LectureAssistantPanel(ToolPanel):
             fieldbackground=palette.surface,
             foreground=palette.ink,
             bordercolor=palette.border,
-            rowheight=28,
+            rowheight=30,
             font=FONTS["small"],
         )
         style.configure(
@@ -1241,7 +1269,7 @@ class LectureAssistantPanel(ToolPanel):
             bordercolor=palette.border,
             relief="flat",
             font=FONTS["body_bold"],
-            padding=(6, 6),
+            padding=(6, 7),
         )
         style.map(
             "Lecture.Treeview",
@@ -1257,30 +1285,21 @@ class LectureAssistantPanel(ToolPanel):
         self._tree.tag_configure("open_new", background=palette.success_bg, foreground=palette.success, font=FONTS["body_bold"])
         self._tree.tag_configure("upcoming", background=palette.warn_bg, foreground=palette.warn)
         self._tree.tag_configure("upcoming_new", background=palette.warn_bg, foreground=palette.warn, font=FONTS["body_bold"])
+        self._tree.tag_configure("scheduled", background=palette.success_bg, foreground=palette.accent, font=FONTS["body_bold"])
+        self._tree.tag_configure("conflict", background=palette.danger_bg, foreground=palette.danger)
         self._tree.tag_configure("exempt", background=palette.surface, foreground=palette.ink)
         self._tree.tag_configure("exempt_new", background=palette.surface, foreground=palette.accent, font=FONTS["body_bold"])
         self._tree.tag_configure("closed", background=palette.surface, foreground=palette.ink_muted)
         self._tree.tag_configure("unknown", background=palette.surface, foreground=palette.ink_secondary)
-
-        for row, left, title_lbl, detail_lbl, pill, rm_btn in self._sched_rows.values():
-            row.configure(
-                bg=palette.surface,
-                highlightbackground=palette.border,
-                highlightcolor=palette.border,
-            )
-            left.configure(bg=palette.surface)
-            title_lbl.configure(fg=palette.ink, bg=palette.surface)
-            detail_lbl.configure(fg=palette.ink_secondary, bg=palette.surface)
-            pill.apply_theme(palette)
-            rm_btn.apply_theme(palette)
 
 
 class LectureAssistantTool(BaseTool):
     tool_id = "lecture_assistant"
     name = "讲座助手"
     category = "sep_tools"
-    summary = "按专题与关键词筛选科学前沿/人文讲座，支持单次预约、到点自动预约与日历导出"
+    summary = "按专题与关键词筛选讲座、课表软冲突过滤及到点预约"
     badge_text = "实用"
+    fill_viewport = True
 
     def create_panel(self, parent: tk.Misc, ctx: ToolContext) -> ToolPanel:
         return LectureAssistantPanel(parent, ctx)

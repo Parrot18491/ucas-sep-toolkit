@@ -42,7 +42,8 @@ ucas-sep-toolkit/
 │   │   ├── eval_rules.py        # 本科期末评教智能规则引擎
 │   │   ├── course_eval_driver.py# 本科期末评教 (bkkcpj) Playwright 驱动
 │   │   ├── lecture_models.py    # 讲座数据模型、专题/关键词筛选与 ICS 导出
-│   │   └── lecture_driver.py    # 教务系统讲座拉取与温和单次预约驱动
+│   │   ├── schedule.py          # 本学期课表解析与讲座时间软冲突检测
+│   │   └── lecture_driver.py    # 教务系统讲座/课表拉取与单次预约驱动
 │   ├── ui/
 │   │   ├── widgets.py           # 卡片、扁平按钮、状态胶囊、滚动容器、日志抽屉
 │   │   └── main_window.py       # 主窗口框架

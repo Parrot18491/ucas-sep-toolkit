@@ -351,12 +351,17 @@ class SepToolkitApp:
         self._header_line = tk.Frame(self._right_area, height=1, bg=p.border)
         self._header_line.pack(fill="x", padx=28)
 
-        # 中间滚动工作区
-        self._scroll = ScrollableFrame(self._right_area, p)
-        self._scroll.pack(fill="both", expand=True)
+        # 中间工作区：支持滚动容器（卡片型）与全高容器（大表格型）两种挂载模式
+        self._body_stack = tk.Frame(self._right_area, bg=p.bg)
+        self._body_stack.pack(fill="both", expand=True)
 
+        self._scroll = ScrollableFrame(self._body_stack, p)
         self._workspace_inner = tk.Frame(self._scroll.content, bg=p.bg)
         self._workspace_inner.pack(fill="both", expand=True, padx=28, pady=20)
+
+        self._viewport_host = tk.Frame(self._body_stack, bg=p.bg)
+        self._viewport_inner = tk.Frame(self._viewport_host, bg=p.bg)
+        self._viewport_inner.pack(fill="both", expand=True, padx=24, pady=(14, 12))
 
         # 底部状态条与可折叠日志抽屉
         self._log_drawer = LogDrawer(
@@ -408,20 +413,33 @@ class SepToolkitApp:
         # 按需懒加载目标工具面板
         panel = self._panels.get(tool_id)
         if panel is None:
-            panel = tool.create_panel(self._workspace_inner, self.ctx)
+            host = self._viewport_inner if tool.fill_viewport else self._workspace_inner
+            panel = tool.create_panel(host, self.ctx)
             panel.apply_theme(self.theme_manager.palette)
             panel.on_task_busy_changed(self.runner.is_running)
             self._panels[tool_id] = panel
+
+        if tool.fill_viewport:
+            self._scroll.pack_forget()
+            self._viewport_host.pack(fill="both", expand=True)
+        else:
+            self._viewport_host.pack_forget()
+            self._scroll.pack(fill="both", expand=True)
 
         panel.pack(fill="both", expand=True)
         self._active_tool_id = tool_id
 
         self._header_title.configure(text=tool.name)
-        self._header_desc.configure(text=tool.summary)
+        if tool.summary and not tool.fill_viewport:
+            self._header_desc.configure(text=tool.summary)
+            self._header_desc.pack(fill="x", pady=(3, 0))
+        else:
+            self._header_desc.pack_forget()
         for tid, nav_item in self._nav_items.items():
             nav_item.set_active(tid == tool_id)
 
-        self._scroll.scroll_to_top()
+        if not tool.fill_viewport:
+            self._scroll.scroll_to_top()
         panel.on_show()
 
     def _quick_switch_theme(self, key: str) -> None:
@@ -467,8 +485,11 @@ class SepToolkitApp:
         self._banner_msg.configure(fg=p.ink, bg=p.warn_bg)
 
         self._header_line.configure(bg=p.border)
+        self._body_stack.configure(bg=p.bg)
         self._scroll.apply_theme(p)
         self._workspace_inner.configure(bg=p.bg)
+        self._viewport_host.configure(bg=p.bg)
+        self._viewport_inner.configure(bg=p.bg)
         self._log_drawer.apply_theme(p)
 
         for panel in self._panels.values():

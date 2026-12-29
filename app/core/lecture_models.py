@@ -103,7 +103,7 @@ class LectureItem:
 
 @dataclass
 class ScheduledReservation:
-    """方案 B：用户明确指定的到点单次自动预约计划。"""
+    """用户明确指定的到点单次自动预约计划。"""
 
     uid: str
     lecture_id: str

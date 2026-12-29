@@ -5,6 +5,7 @@ from __future__ import annotations
 import tempfile
 import time
 import unittest
+from datetime import date
 from pathlib import Path
 
 from app.core.eval_rules import (
@@ -26,6 +27,13 @@ from app.core.lecture_models import (
     parse_action_cell,
 )
 from app.core.runner import TaskEvent, TaskHandle, TaskRunner
+from app.core.schedule import (
+    ScheduleStore,
+    TermSchedule,
+    detect_lecture_conflicts,
+    parse_coursetime_blocks,
+    pick_active_semester,
+)
 from app.core.session import _sanitize_cookies_for_restore, is_sep_authenticated_url
 from app.storage import SettingsStore
 from app.theme import THEME_ORDER, ThemeManager
@@ -430,6 +438,56 @@ class LectureModelsTests(unittest.TestCase):
             reloaded = store.load()
             self.assertEqual(len(reloaded.scheduled), 1)
             self.assertEqual(reloaded.scheduled[0].trigger_at, "2027-01-02 12:00:00")
+
+
+class ScheduleConflictTests(unittest.TestCase):
+    def test_parse_coursetime_and_soft_conflict_detection(self) -> None:
+        blocks = [
+            {
+                "time_text": "星期一： 第3、4节。",
+                "location": "教三楼307",
+                "weeks_text": "1、2、3、4、5、6、7、8、9、10、11、12、13、14、15、16、17、18",
+            },
+            {
+                "time_text": "星期六： 第3、4节。",
+                "location": "教三楼307",
+                "weeks_text": "6",  # 单次调休补课，无基准日期时不应造成每周六误判
+            },
+        ]
+        slots = parse_coursetime_blocks("312906", "数学物理方法", blocks)
+        self.assertEqual(len(slots), 2)
+        self.assertEqual(slots[0].weekday, 1)
+        self.assertEqual(slots[0].periods, [3, 4])
+
+        sched = TermSchedule(
+            term_name="2026—2027学年(秋)第一学期",
+            course_count=1,
+            slots=slots,
+        )
+
+        # 2026-12-28 是星期一，10:25-12:00 与周一第3、4节（10:30-12:10）重叠 -> 软冲突命中
+        hits_mon = detect_lecture_conflicts("2026-12-28 10:25-12:00", sched)
+        self.assertEqual(hits_mon, ["数学物理方法"])
+
+        # 2026-12-28 13:30-15:30（周一午后）不重叠 -> 无冲突
+        self.assertEqual(detect_lecture_conflicts("2026-12-28 13:30-15:30", sched), [])
+
+        # 2026-12-26 是星期六，无 term_start_date 时自动忽略单次周六补课块 -> 不误判
+        self.assertEqual(detect_lecture_conflicts("2026-12-26 10:30-12:00", sched), [])
+
+        # 学期自动识别（12月匹配当年秋季学期，而非次年春季选课学期）
+        terms = ["2026—2027学年(春)第二学期", "2026—2027学年(秋)第一学期", "2025—2026学年(春)第二学期"]
+        self.assertEqual(
+            pick_active_semester(terms, today=date(2026, 12, 29)),
+            "2026—2027学年(秋)第一学期",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            st = ScheduleStore(path=Path(tmp) / "schedule_cache.json")
+            st.save(sched)
+            loaded = st.load()
+            self.assertEqual(loaded.course_count, 1)
+            self.assertEqual(len(loaded.slots), 2)
 
 
 if __name__ == "__main__":

@@ -137,6 +137,7 @@ class BaseTool(ABC):
     category: str = "sep_tools"  # workspace | sep_tools | system
     summary: str = ""
     badge_text: str = ""
+    fill_viewport: bool = False  # True 时直接撑满主工作区高度（适合大表格类工具）
 
     @abstractmethod
     def create_panel(self, parent: tk.Misc, ctx: ToolContext) -> ToolPanel:

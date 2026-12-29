@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from urllib.parse import urljoin
 
 from playwright.sync_api import Dialog, Page
@@ -15,6 +16,7 @@ from ..config import (
     JWXK_HOME_URL,
     JWXK_HUMANITIES_LECTURE_URL,
     JWXK_HUMANITIES_STUDENT_URL,
+    JWXK_SELECTED_COURSE_URL,
 )
 from .lecture_models import (
     LectureItem,
@@ -22,6 +24,12 @@ from .lecture_models import (
     parse_action_cell,
 )
 from .runner import TaskHandle
+from .schedule import (
+    CourseTimeSlot,
+    TermSchedule,
+    parse_coursetime_blocks,
+    pick_active_semester,
+)
 from .session import BrowserSessionManager, SepClient
 
 _STAT_BANNER_RE = re.compile(r"累计听讲座\s*\d+\s*次[，,]?\s*其中有效\s*\d+\s*次")
@@ -303,9 +311,118 @@ class LectureDriver:
                     detail[str(entry[0])] = str(entry[1])
         return detail
 
+    def fetch_current_term_schedule(
+        self,
+        existing_term_start_date: str = "",
+    ) -> TermSchedule:
+        """
+        从教务系统「已选课程」(/courseManage/selectedCourse) 抓取当前正在上课学期的全部课表。
+        通过页面内并发 fetch(/course/coursetime/{id}) 解析上课星期、节次与周次，速度极快。
+        """
+        client, page = self._ensure_jwxk_page(headless=self.headless_first)
+        self.handle.status("正在读取已选课程列表...")
+        self._goto_jwxk(client, page, JWXK_SELECTED_COURSE_URL)
+
+        raw_courses = page.evaluate(
+            """() => {
+                const table = document.querySelector('table.table, table');
+                if (!table) return [];
+                const headers = Array.from(table.querySelectorAll('thead th, thead td'))
+                    .map(el => (el.innerText || '').trim());
+                const idxName = Math.max(0, headers.findIndex(h => h.includes('课程名称')));
+                const idxTerm = headers.findIndex(h => h.includes('学期'));
+                const idxDrop = headers.findIndex(h => h.includes('退课'));
+                return Array.from(table.querySelectorAll('tbody tr')).map(tr => {
+                    const tds = Array.from(tr.querySelectorAll('td'));
+                    if (tds.length < 4) return null;
+                    const nameTd = tds[idxName] || tds[2];
+                    const link = nameTd ? nameTd.querySelector('a[href*="/course/coursetime/"]') : null;
+                    const href = link ? (link.getAttribute('href') || '') : '';
+                    const name = (nameTd ? nameTd.innerText : '').trim();
+                    const term = idxTerm >= 0 && tds[idxTerm] ? (tds[idxTerm].innerText || '').trim() : '';
+                    const dropRes = idxDrop >= 0 && tds[idxDrop] ? (tds[idxDrop].innerText || '').trim() : '';
+                    if (!href || !name) return null;
+                    if (dropRes.includes('成功') || dropRes.includes('已退')) return null;
+                    return { name, href, term };
+                }).filter(Boolean);
+            }"""
+        )
+
+        if not isinstance(raw_courses, list) or not raw_courses:
+            return TermSchedule(
+                term_name="",
+                course_count=0,
+                slots=[],
+                term_start_date=existing_term_start_date,
+                synced_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            )
+
+        unique_terms: list[str] = []
+        for rc in raw_courses:
+            t = str(rc.get("term") or "").strip()
+            if t and t not in unique_terms:
+                unique_terms.append(t)
+
+        active_term = pick_active_semester(unique_terms)
+        target_courses = [
+            rc for rc in raw_courses if (not active_term or str(rc.get("term") or "").strip() == active_term)
+        ]
+
+        self.handle.status(f"正在解析「{active_term or '当前学期'}」共 {len(target_courses)} 门课程时间...")
+        all_slots: list[CourseTimeSlot] = []
+        total = max(1, len(target_courses))
+
+        for idx, rc in enumerate(target_courses, start=1):
+            self.handle.check_cancelled()
+            href = str(rc.get("href") or "")
+            cname = str(rc.get("name") or "").strip()
+            cid = href.rstrip("/").split("/")[-1]
+            blocks = page.evaluate(
+                """async (url) => {
+                    try {
+                        const resp = await fetch(url, { credentials: 'include' });
+                        const html = await resp.text();
+                        const doc = new DOMParser().parseFromString(html, 'text/html');
+                        const rows = Array.from(doc.querySelectorAll('table tr'));
+                        const out = [];
+                        let cur = null;
+                        for (const tr of rows) {
+                            const cells = Array.from(tr.querySelectorAll('th, td'));
+                            if (cells.length < 2) continue;
+                            const k = (cells[0].innerText || '').trim();
+                            const v = (cells[1].innerText || '').trim();
+                            if (k.includes('上课时间')) {
+                                if (cur) out.push(cur);
+                                cur = { time_text: v, location: '', weeks_text: '' };
+                            } else if (k.includes('上课地点') && cur) {
+                                cur.location = v;
+                            } else if (k.includes('上课周次') && cur) {
+                                cur.weeks_text = v;
+                            }
+                        }
+                        if (cur) out.push(cur);
+                        return out;
+                    } catch (e) {
+                        return [];
+                    }
+                }""",
+                href,
+            )
+            if isinstance(blocks, list):
+                all_slots.extend(parse_coursetime_blocks(cid, cname, blocks))
+            self.handle.progress(idx / total, f"解析课表 ({idx}/{total})：{cname}")
+
+        return TermSchedule(
+            term_name=active_term,
+            course_count=len(target_courses),
+            slots=all_slots,
+            term_start_date=existing_term_start_date,
+            synced_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        )
+
     def precheck_session_silent(self) -> tuple[bool, str]:
         """
-        方案 B 提前检活：在开放预约前 3 分钟纯静默检查 SEP + jwxk 会话是否依然有效。
+        定时预约前置检活：在开放预约前 3 分钟纯静默检查 SEP + jwxk 会话是否依然有效。
         不弹登录窗；若失效则由 GUI 提醒用户提前手动续登。
         """
         client = self._build_client(headless_first=True)
