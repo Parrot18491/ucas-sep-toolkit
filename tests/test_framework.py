@@ -166,13 +166,13 @@ class FrameworkCoreTests(unittest.TestCase):
         received: list[str] = []
         mgr.subscribe(lambda p: received.append(p.key))
 
-        for key in ("sage", "mistBlue", "blushOat", "duskLilac", "darkInk", "obsidian", "forest", "midnight", "cream"):
+        for key in ("sage", "mistBlue", "blushOat", "duskLilac", "darkInk", "pitch", "obsidian", "forest", "midnight", "cream"):
             mgr.set_theme(key)
         self.assertEqual(
             received,
-            ["sage", "mist", "blush", "lilac", "dark", "obsidian", "forest", "midnight", "cream"],
+            ["sage", "mist", "blush", "lilac", "dark", "pitch", "obsidian", "forest", "midnight", "cream"],
         )
-        self.assertEqual(len(THEME_ORDER), 9)
+        self.assertEqual(len(THEME_ORDER), 10)
 
         mgr.set_theme("nonexistent")
         self.assertEqual(mgr.key, "cream")

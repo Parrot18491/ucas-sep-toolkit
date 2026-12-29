@@ -27,12 +27,12 @@ class SettingsPanel(ToolPanel):
         self._labels_secondary: list[tk.Label] = []
         self._theme_cards: dict[str, tuple[tk.Frame, tk.Frame, tk.Label, tk.Label]] = {}
 
-        # 1. 护眼主题（浅色 5 套 + 深色 4 套）
+        # 1. 护眼主题（浅色 5 套 + 深色 5 套）
         theme_card = Card(
             self,
             p,
             title="护眼主题配色",
-            subtitle="浅色纸面（5 套）与桌面深色（4 套），点击即刻生效并自动保存。",
+            subtitle="浅色纸面（5 套）与桌面深色（5 套），点击即刻生效并自动保存。",
         )
         theme_card.pack(fill="x", pady=(0, 16))
         self._cards.append(theme_card)

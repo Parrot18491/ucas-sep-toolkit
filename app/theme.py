@@ -269,6 +269,32 @@ THEMES: dict[str, ThemePalette] = {
         log_bg="#151A25",
         is_dark=True,
     ),
+    "pitch": ThemePalette(
+        key="pitch",
+        label="极夜纯黑",
+        swatch="#070708",
+        bg="#070708",
+        sidebar_bg="#101014",
+        surface="#121216",
+        surface_subtle="#1A1B21",
+        surface_active="#24262F",
+        ink="#FFFFFF",
+        ink_secondary="#9A9CA6",
+        ink_muted="#636670",
+        border="#21222A",
+        border_strong="#333542",
+        accent="#2F71E3",
+        accent_hover="#4382EB",
+        accent_fg="#FFFFFF",
+        success="#4EA874",
+        success_bg="#12241A",
+        warn="#D4A359",
+        warn_bg="#261E11",
+        danger="#D96B70",
+        danger_bg="#281517",
+        log_bg="#0B0B0E",
+        is_dark=True,
+    ),
 }
 
 # 兼容 design-system/palette-tokens.json 中的 camelCase 主题键名
@@ -281,10 +307,11 @@ THEME_ALIASES: dict[str, str] = {
     "dusk-lilac": "lilac",
     "darkInk": "dark",
     "dark-ink": "dark",
+    "antigravity": "pitch",
 }
 
 LIGHT_THEMES = ["cream", "sage", "mist", "blush", "lilac"]
-DARK_THEMES = ["dark", "obsidian", "forest", "midnight"]
+DARK_THEMES = ["dark", "pitch", "obsidian", "forest", "midnight"]
 THEME_ORDER = LIGHT_THEMES + DARK_THEMES
 
 FONT_FAMILY = "Microsoft YaHei UI"
