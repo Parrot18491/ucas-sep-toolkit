@@ -38,7 +38,7 @@ from app.core.session import _sanitize_cookies_for_restore, is_sep_authenticated
 from app.storage import SettingsStore
 from app.theme import THEME_ORDER, ThemeManager
 from app.tools.registry import build_default_registry
-from app.ui.main_window import SepToolkitApp
+from app.ui.main_window import SepToolkitApp, compute_centered_half_geometry
 
 
 class EvalRulesTests(unittest.TestCase):
@@ -244,6 +244,13 @@ class FrameworkCoreTests(unittest.TestCase):
         self.assertFalse(is_sep_authenticated_url("https://sep.ucas.ac.cn/"))
         self.assertFalse(is_sep_authenticated_url("https://sep.ucas.ac.cn/?loginFrom=/appStore"))
         self.assertFalse(is_sep_authenticated_url("https://sep.ucas.ac.cn/slogin"))
+
+    def test_centered_half_screen_geometry(self) -> None:
+        w, h, x, y = compute_centered_half_geometry(2560, 1600)
+        area_ratio = (w * h) / (2560 * 1600)
+        self.assertAlmostEqual(area_ratio, 0.5, delta=0.02)
+        self.assertEqual(x, (2560 - w) // 2)
+        self.assertGreaterEqual(y, 0)
 
     def test_gui_smoke_navigation_and_theme_switch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

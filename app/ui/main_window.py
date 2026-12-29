@@ -35,6 +35,24 @@ def enable_windows_dpi_awareness() -> None:
             pass
 
 
+def compute_centered_half_geometry(
+    screen_w: int,
+    screen_h: int,
+    min_w: int = 880,
+    min_h: int = 560,
+) -> tuple[int, int, int, int]:
+    """计算居中且占屏幕 1/2 面积的窗口尺寸与坐标（√0.5 ≈ 0.707）。"""
+    scale = 0.707
+    target_w = max(min_w, int(round(screen_w * scale)))
+    target_h = max(min_h, int(round(screen_h * scale)))
+    w = min(target_w, max(min_w, screen_w - 60))
+    h = min(target_h, max(min_h, screen_h - 90))
+    x = max(0, (screen_w - w) // 2)
+    # 略向上偏移 18px，视觉上扣除底部任务栏后更居中
+    y = max(0, (screen_h - h) // 2 - 18)
+    return w, h, x, y
+
+
 class SidebarNavItem(tk.Frame):
     """左侧边栏极简导航项（带左侧细竖条激活指示）。"""
 
@@ -167,11 +185,10 @@ class SepToolkitApp:
         self.root = tk.Tk()
         self.root.title(f"{APP_NAME} · {APP_SUBTITLE}")
         self.root.minsize(880, 560)
-        geom = str(self.settings.get("window_geometry") or "1040x680")
-        try:
-            self.root.geometry(geom)
-        except Exception:
-            self.root.geometry("1040x680")
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        w, h, x, y = compute_centered_half_geometry(sw, sh)
+        self.root.geometry(f"{w}x{h}+{x}+{y}")
 
         self.ctx = ToolContext(
             theme_manager=self.theme_manager,
@@ -705,10 +722,6 @@ class SepToolkitApp:
         self.root.after(80, self._poll_events)
 
     def _on_close(self) -> None:
-        try:
-            self.settings.set("window_geometry", self.root.geometry())
-        except Exception:
-            pass
         if self.runner.is_running:
             self.runner.cancel()
         self.root.destroy()
