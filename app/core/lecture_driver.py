@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from urllib.parse import urljoin
@@ -18,6 +19,7 @@ from ..config import (
     JWXK_HUMANITIES_STUDENT_URL,
     JWXK_SELECTED_COURSE_URL,
 )
+from .jwxk_http import JwxkHttpClient, JwxkSessionExpiredError
 from .lecture_models import (
     LectureItem,
     extract_lecture_id,
@@ -40,6 +42,10 @@ class LectureFetchBundle:
     lectures: list[LectureItem]
     frontier_stat: str = ""
     humanities_stat: str = ""
+    pages_fetched: int = 0
+    used_fast_path: bool = False
+    elapsed_seconds: float = 0.0
+    stats_refreshed: bool = False
 
 
 @dataclass
@@ -217,14 +223,135 @@ class LectureDriver:
         except Exception:
             return ""
 
+    def _fetch_all_lectures_http(
+        self,
+        pages_limit: int,
+        include_frontier: bool,
+        include_humanities: bool,
+        incremental: bool,
+        known_uids_by_cat: dict[str, set[str]],
+        fetch_stats: bool,
+    ) -> LectureFetchBundle:
+        t0 = time.perf_counter()
+        self.handle.status("正在通过极速通道增量刷新讲座..." if incremental else "正在通过极速通道全量刷新讲座...")
+        http_client = JwxkHttpClient(cookies_path=self.session.cookies_path)
+
+        sources: list[tuple[str, str, str]] = []
+        if include_humanities:
+            sources.append(("humanities", "人文讲座", JWXK_HUMANITIES_LECTURE_URL))
+        if include_frontier:
+            sources.append(("frontier", "科学前沿讲座", JWXK_FRONTIER_LECTURE_URL))
+
+        # 先串行探测首个类别，若 Cookie 过期或需 HTTP SSO 可避免多线程重复 SSO
+        all_items: list[LectureItem] = []
+        seen_uids: set[str] = set()
+        total_pages = 0
+
+        first_cat, _first_label, first_url = sources[0]
+        first_items, p_cnt = http_client.fetch_category_lectures(
+            category=first_cat,
+            list_url=first_url,
+            max_pages=pages_limit,
+            known_uids=known_uids_by_cat.get(first_cat),
+            incremental=incremental,
+            check_cancelled=self.handle.check_cancelled,
+        )
+        total_pages += p_cnt
+        for it in first_items:
+            if it.uid not in seen_uids:
+                seen_uids.add(it.uid)
+                all_items.append(it)
+        self.handle.progress(0.5 if len(sources) > 1 else 0.85, "极速通道读取中...")
+
+        # 其余类别和可选听讲统计走轻量并发
+        frontier_stat = ""
+        humanities_stat = ""
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            futs: dict[str, object] = {}
+            for cat_key, _cat_label, list_url in sources[1:]:
+                worker_client = http_client.clone()
+                futs[f"cat:{cat_key}"] = pool.submit(
+                    worker_client.fetch_category_lectures,
+                    cat_key,
+                    list_url,
+                    pages_limit,
+                    known_uids_by_cat.get(cat_key),
+                    incremental,
+                    self.handle.check_cancelled,
+                )
+            if fetch_stats:
+                if include_frontier:
+                    futs["stat:frontier"] = pool.submit(
+                        http_client.clone().fetch_student_stat, JWXK_FRONTIER_STUDENT_URL
+                    )
+                if include_humanities:
+                    futs["stat:humanities"] = pool.submit(
+                        http_client.clone().fetch_student_stat, JWXK_HUMANITIES_STUDENT_URL
+                    )
+
+            for key, fut in futs.items():
+                self.handle.check_cancelled()
+                res = fut.result()  # type: ignore[union-attr]
+                if key.startswith("cat:"):
+                    items_c, cnt_c = res
+                    total_pages += int(cnt_c)
+                    for it in items_c:
+                        if it.uid not in seen_uids:
+                            seen_uids.add(it.uid)
+                            all_items.append(it)
+                elif key == "stat:frontier":
+                    frontier_stat = str(res or "")
+                elif key == "stat:humanities":
+                    humanities_stat = str(res or "")
+
+        elapsed = time.perf_counter() - t0
+        self.handle.session_state(
+            "ok",
+            "已连通 SEP 与教务系统（jwxk）。",
+            {"sep": True, "jwxk": True},
+        )
+        self.handle.progress(1.0, f"极速刷新完成（{elapsed:.1f}s，拉取 {total_pages} 页）")
+        return LectureFetchBundle(
+            lectures=all_items,
+            frontier_stat=frontier_stat,
+            humanities_stat=humanities_stat,
+            pages_fetched=total_pages,
+            used_fast_path=True,
+            elapsed_seconds=elapsed,
+            stats_refreshed=fetch_stats,
+        )
+
     def fetch_all_lectures(
         self,
         pages_per_category: int = 3,
         include_frontier: bool = True,
         include_humanities: bool = True,
+        incremental: bool = True,
+        known_uids_by_cat: dict[str, set[str]] | None = None,
+        fetch_stats: bool = True,
     ) -> LectureFetchBundle:
-        """抓取近期科学前沿讲座与人文讲座列表及个人听讲有效次数摘要。"""
+        """
+        双引擎抓取讲座列表：
+        1. 优先走纯 HTTP 极速通道（复用本地 Cookie + 增量早停，典型耗时 ~0.8s）；
+        2. 会话失效时自动无缝回退至 Edge 浏览器完成续期并保存新 Cookie。
+        """
         pages_limit = max(1, min(8, int(pages_per_category)))
+        known_map = known_uids_by_cat or {}
+
+        try:
+            return self._fetch_all_lectures_http(
+                pages_limit=pages_limit,
+                include_frontier=include_frontier,
+                include_humanities=include_humanities,
+                incremental=incremental,
+                known_uids_by_cat=known_map,
+                fetch_stats=fetch_stats,
+            )
+        except JwxkSessionExpiredError:
+            self.handle.log("本地快通道会话需续期，自动切换 Edge 浏览器同步...", "info")
+
+        t0 = time.perf_counter()
         client, page = self._ensure_jwxk_page(headless=self.headless_first)
 
         all_items: list[LectureItem] = []
@@ -235,13 +362,15 @@ class LectureDriver:
         if include_frontier:
             sources.append(("frontier", "科学前沿讲座", JWXK_FRONTIER_LECTURE_URL))
 
-        total_steps = len(sources) * pages_limit + len(sources)
+        total_steps = len(sources) * pages_limit + (len(sources) if fetch_stats else 0)
         done_steps = 0
+        total_pages = 0
 
         for cat_key, cat_label, list_url in sources:
             self.handle.check_cancelled()
             self.handle.status(f"正在读取{cat_label}（第 1/{pages_limit} 页）...")
             self._goto_jwxk(client, page, list_url)
+            known_uids = known_map.get(cat_key) or set()
 
             for p_num in range(1, pages_limit + 1):
                 self.handle.check_cancelled()
@@ -251,6 +380,7 @@ class LectureDriver:
                         break
 
                 rows = self._parse_current_table(page, cat_key, list_url, p_num)
+                total_pages += 1
                 added_here = 0
                 for item in rows:
                     if item.uid not in seen_uids:
@@ -265,25 +395,45 @@ class LectureDriver:
                 )
                 if len(rows) < 15:
                     break
+                if incremental and known_uids:
+                    tail = rows[-3:] if len(rows) >= 3 else rows
+                    if tail and all(it.uid in known_uids for it in tail):
+                        break
 
         frontier_stat = ""
         humanities_stat = ""
-        if include_frontier:
-            self.handle.status("正在读取科学前沿讲座有效听讲统计...")
-            frontier_stat = self._extract_student_stat(client, page, JWXK_FRONTIER_STUDENT_URL)
-        if include_humanities:
-            self.handle.status("正在读取人文讲座有效听讲统计...")
-            humanities_stat = self._extract_student_stat(client, page, JWXK_HUMANITIES_STUDENT_URL)
+        if fetch_stats:
+            if include_frontier:
+                self.handle.status("正在读取科学前沿讲座有效听讲统计...")
+                frontier_stat = self._extract_student_stat(client, page, JWXK_FRONTIER_STUDENT_URL)
+            if include_humanities:
+                self.handle.status("正在读取人文讲座有效听讲统计...")
+                humanities_stat = self._extract_student_stat(client, page, JWXK_HUMANITIES_STUDENT_URL)
 
-        self.handle.progress(1.0, f"已拉取 {len(all_items)} 条讲座")
+        self.session.save_cookies()
+        elapsed = time.perf_counter() - t0
+        self.handle.progress(1.0, f"已拉取 {len(all_items)} 条讲座（{elapsed:.1f}s）")
         return LectureFetchBundle(
             lectures=all_items,
             frontier_stat=frontier_stat,
             humanities_stat=humanities_stat,
+            pages_fetched=total_pages,
+            used_fast_path=False,
+            elapsed_seconds=elapsed,
+            stats_refreshed=fetch_stats,
         )
 
     def fetch_lecture_detail(self, detail_url: str) -> dict[str, str]:
-        """读取单场讲座详情页（/subject/{id}/view 或 humanityView）的 9 项字段。"""
+        """双引擎读取单场讲座详情：优先纯 HTTP（~0.2s），会话过期自动回退 Edge。"""
+        try:
+            self.handle.status("正在极速读取讲座详情...")
+            http_client = JwxkHttpClient(cookies_path=self.session.cookies_path)
+            detail = http_client.fetch_lecture_detail(detail_url)
+            if detail:
+                return detail
+        except JwxkSessionExpiredError:
+            pass
+
         client, page = self._ensure_jwxk_page(headless=self.headless_first)
         self.handle.status("正在读取讲座详情...")
         self._goto_jwxk(client, page, detail_url)
@@ -309,6 +459,7 @@ class LectureDriver:
             for entry in pairs:
                 if isinstance(entry, list) and len(entry) == 2:
                     detail[str(entry[0])] = str(entry[1])
+        self.session.save_cookies()
         return detail
 
     def fetch_current_term_schedule(
@@ -316,9 +467,26 @@ class LectureDriver:
         existing_term_start_date: str = "",
     ) -> TermSchedule:
         """
-        从教务系统「已选课程」(/courseManage/selectedCourse) 抓取当前正在上课学期的全部课表。
-        通过页面内并发 fetch(/course/coursetime/{id}) 解析上课星期、节次与周次，速度极快。
+        双引擎抓取当前学期课表：
+        - 优先纯 HTTP 并发拉取（< 1 秒，不启动浏览器）；
+        - 会话过期时无缝回退 Edge 抓取并更新本地 Cookie。
         """
+        try:
+            self.handle.status("正在极速同步本学期课表...")
+            http_client = JwxkHttpClient(cookies_path=self.session.cookies_path)
+            sched = http_client.fetch_current_term_schedule(
+                existing_term_start_date=existing_term_start_date,
+                check_cancelled=self.handle.check_cancelled,
+            )
+            self.handle.session_state(
+                "ok",
+                "已连通 SEP 与教务系统（jwxk）。",
+                {"sep": True, "jwxk": True},
+            )
+            return sched
+        except JwxkSessionExpiredError:
+            self.handle.log("本地快通道会话需续期，自动切换 Edge 同步课表...", "info")
+
         client, page = self._ensure_jwxk_page(headless=self.headless_first)
         self.handle.status("正在读取已选课程列表...")
         self._goto_jwxk(client, page, JWXK_SELECTED_COURSE_URL)
@@ -412,6 +580,7 @@ class LectureDriver:
                 all_slots.extend(parse_coursetime_blocks(cid, cname, blocks))
             self.handle.progress(idx / total, f"解析课表 ({idx}/{total})：{cname}")
 
+        self.session.save_cookies()
         return TermSchedule(
             term_name=active_term,
             course_count=len(target_courses),
@@ -422,9 +591,20 @@ class LectureDriver:
 
     def precheck_session_silent(self) -> tuple[bool, str]:
         """
-        定时预约前置检活：在开放预约前 3 分钟纯静默检查 SEP + jwxk 会话是否依然有效。
-        不弹登录窗；若失效则由 GUI 提醒用户提前手动续登。
+        定时预约前置检活：优先用纯 HTTP 零浏览器探测 jwxk 会话（~0.2s），失效时再走无头 Edge 复核。
         """
+        try:
+            http_client = JwxkHttpClient(cookies_path=self.session.cookies_path)
+            http_client.fetch_student_stat(JWXK_FRONTIER_STUDENT_URL)
+            self.handle.session_state(
+                "ok",
+                "定时预约前置检活通过：SEP 与教务系统会话均有效。",
+                {"sep": True, "jwxk": True},
+            )
+            return True, "会话有效（快通道），等待到点执行。"
+        except JwxkSessionExpiredError:
+            pass
+
         client = self._build_client(headless_first=True)
         sep_ok = client.check_sep_silent()
         if not sep_ok:

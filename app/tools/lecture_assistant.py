@@ -115,7 +115,7 @@ class LectureAssistantPanel(ToolPanel):
             row1,
             p,
             text="刷新讲座",
-            command=self._refresh_lectures,
+            command=lambda: self._refresh_lectures(incremental=True),
             variant="primary",
             padx=12,
             pady=5,
@@ -124,6 +124,20 @@ class LectureAssistantPanel(ToolPanel):
         self._refresh_btn.pack(side="left", padx=(0, 6))
         self._buttons.append(self._refresh_btn)
         self._busy_buttons.append(self._refresh_btn)
+
+        self._full_refresh_btn = FlatButton(
+            row1,
+            p,
+            text="全量",
+            command=lambda: self._refresh_lectures(incremental=False),
+            variant="ghost",
+            padx=8,
+            pady=5,
+            font=FONTS["small"],
+        )
+        self._full_refresh_btn.pack(side="left", padx=(0, 6))
+        self._buttons.append(self._full_refresh_btn)
+        self._busy_buttons.append(self._full_refresh_btn)
 
         self._sync_sched_btn = FlatButton(
             row1,
@@ -702,7 +716,7 @@ class LectureAssistantPanel(ToolPanel):
     # ------------------------------------------------------------------
     # 核心任务：刷新讲座、同步课表、查看详情、立即预约、导出日历
     # ------------------------------------------------------------------
-    def _refresh_lectures(self) -> None:
+    def _refresh_lectures(self, incremental: bool = True) -> None:
         self._save_filter_prefs()
         try:
             pages = int(self._pages_var.get() or "3")
@@ -711,6 +725,19 @@ class LectureAssistantPanel(ToolPanel):
         cat = self._category_key()
         inc_frontier = cat in ("all", "frontier")
         inc_humanities = cat in ("all", "humanities")
+        refreshed_cats: set[str] = set()
+        if inc_frontier:
+            refreshed_cats.add("frontier")
+        if inc_humanities:
+            refreshed_cats.add("humanities")
+
+        known_by_cat: dict[str, set[str]] = {"frontier": set(), "humanities": set()}
+        for x in self._snapshot.lectures:
+            known_by_cat.setdefault(x.category, set()).add(x.uid)
+
+        # 全量刷新或距离上次拉取听讲统计超过 6 小时才顺带刷新听讲统计
+        need_stats = (not incremental) or self._store.stats_need_refresh(self._snapshot)
+        mode_label = "增量刷新讲座" if incremental else "全量刷新讲座"
 
         def _job(handle: TaskHandle) -> LectureFetchBundle:
             with self.ctx.create_session(handle) as session:
@@ -723,31 +750,36 @@ class LectureAssistantPanel(ToolPanel):
                     pages_per_category=pages,
                     include_frontier=inc_frontier,
                     include_humanities=inc_humanities,
+                    incremental=incremental,
+                    known_uids_by_cat=known_by_cat,
+                    fetch_stats=need_stats,
                 )
 
         def _done(ok: bool, result: object, _err: str | None) -> None:
             if not ok or not isinstance(result, LectureFetchBundle):
                 return
-            merged_list = list(result.lectures)
-            if cat != "all":
-                other = [x for x in self._snapshot.lectures if x.category != cat]
-                merged_list.extend(other)
-
             snapshot, new_count = self._store.merge_fresh_lectures(
-                merged_list,
+                result.lectures,
                 frontier_stat=result.frontier_stat,
                 humanities_stat=result.humanities_stat,
+                incremental=incremental,
+                refreshed_categories=refreshed_cats,
+                stats_refreshed=result.stats_refreshed,
             )
             self._snapshot = snapshot
             self._recompute_conflicts()
             self._rebuild_topic_options()
             self._render_table()
-            msg = f"讲座已刷新：{len(result.lectures)} 场"
+            via = "快通道" if result.used_fast_path else "Edge"
+            msg = (
+                f"{mode_label}完成（{via} {result.elapsed_seconds:.1f}s，"
+                f"拉取 {result.pages_fetched} 页，当前缓存 {len(snapshot.lectures)} 场）"
+            )
             if new_count > 0:
-                msg += f"（新增 {new_count} 场）"
+                msg += f"，新增 {new_count} 场"
             self.ctx.log_local(msg, "success")
 
-        self.ctx.run_task("刷新讲座列表", _job, on_done=_done)
+        self.ctx.run_task(mode_label, _job, on_done=_done)
 
     def _sync_schedule(self) -> None:
         def _job(handle: TaskHandle) -> TermSchedule:
@@ -775,9 +807,16 @@ class LectureAssistantPanel(ToolPanel):
 
         self.ctx.run_task("同步本学期课表", _job, on_done=_done)
 
-    def _view_selected_detail(self) -> None:
+    def _view_selected_detail(self, force_refresh: bool = False) -> None:
         item = self._selected_item()
-        if item is None or not item.detail_url or self.ctx.runner.is_running:
+        if item is None or not item.detail_url:
+            return
+        if not force_refresh:
+            cached = self._store.get_cached_detail(item.uid)
+            if cached:
+                self._open_detail_dialog(item, cached, from_cache=True)
+                return
+        if self.ctx.runner.is_running:
             return
 
         def _job(handle: TaskHandle) -> dict[str, str]:
@@ -791,11 +830,18 @@ class LectureAssistantPanel(ToolPanel):
 
         def _done(ok: bool, result: object, _err: str | None) -> None:
             if ok and isinstance(result, dict):
-                self._open_detail_dialog(item, result)
+                self._store.save_cached_detail(item.uid, result)
+                self._snapshot = self._store.load()
+                self._open_detail_dialog(item, result, from_cache=False)
 
         self.ctx.run_task(f"讲座详情 · {item.title[:16]}", _job, on_done=_done)
 
-    def _open_detail_dialog(self, item: LectureItem, detail: dict[str, str]) -> None:
+    def _open_detail_dialog(
+        self,
+        item: LectureItem,
+        detail: dict[str, str],
+        from_cache: bool = False,
+    ) -> None:
         p = self.ctx.palette
         win = tk.Toplevel(self)
         win.title(item.title)
@@ -878,7 +924,15 @@ class LectureAssistantPanel(ToolPanel):
             text="在 Edge 打开",
             command=lambda: self._open_url_in_edge(item.title, item.detail_url),
             variant="secondary",
-        ).pack(side="left")
+        ).pack(side="left", padx=(0, 8))
+        if from_cache:
+            FlatButton(
+                btn_bar,
+                p,
+                text="重新拉取",
+                command=lambda: (win.destroy(), self._view_selected_detail(force_refresh=True)),
+                variant="ghost",
+            ).pack(side="left")
         FlatButton(btn_bar, p, text="关闭", command=win.destroy, variant="ghost").pack(side="right")
 
     def _open_url_in_edge(self, title: str, url: str) -> None:

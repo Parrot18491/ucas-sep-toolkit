@@ -5,8 +5,11 @@ from __future__ import annotations
 import tempfile
 import time
 import unittest
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from unittest.mock import MagicMock
+
+import requests
 
 from app.core.eval_rules import (
     EvalFillConfig,
@@ -14,6 +17,17 @@ from app.core.eval_rules import (
     decide_checkbox_answers,
     decide_radio_answer,
     decide_text_answer,
+)
+from app.core.jwxk_http import (
+    JwxkHttpClient,
+    JwxkSessionExpiredError,
+    is_jwxk_response_valid,
+    load_cookies_into_session,
+    parse_coursetime_html,
+    parse_lecture_detail_html,
+    parse_lecture_table_html,
+    parse_selected_courses_html,
+    parse_student_stat_html,
 )
 from app.core.lecture_models import (
     LectureFilter,
@@ -499,6 +513,215 @@ class ScheduleConflictTests(unittest.TestCase):
             loaded = st.load()
             self.assertEqual(loaded.course_count, 1)
             self.assertEqual(len(loaded.slots), 2)
+
+
+class FastPathAndCacheTests(unittest.TestCase):
+    def _build_table_html(self, start_id: int, count: int) -> str:
+        rows = []
+        for i in range(count):
+            lid = start_id + i
+            if i == 0:
+                op = f'<a href="/subject/{lid}/humanityView">查看详情</a> <a href="#" onclick="toSign(\'{lid}\',\'2026-12-31 15:30-17:30\')">报名</a>'
+            elif i == 1:
+                op = f'<a href="/subject/{lid}/humanityView">查看详情</a> 预约时间：2026-12-31 00:00~2027-01-29 23:00'
+            else:
+                op = f'<a href="/subject/{lid}/humanityView">查看详情</a> 此讲座无需报名'
+            rows.append(
+                f"<tr><td>明德讲堂</td><td>测试讲座{lid}</td><td>2</td>"
+                f"<td>主会场：玉泉路</td><td>2026-12-31 15:30-17:30</td>"
+                f"<td>全校学生</td><td>主讲{i}</td><td>人文学院</td><td>{op}</td></tr>"
+            )
+        return (
+            '<html><body><form id="frm" method="post">'
+            '<input type="text" name="lectureName" value="">'
+            '<input type="hidden" name="pageNum" value="1">'
+            '</form><table class="table"><tbody>'
+            + "".join(rows)
+            + "</tbody></table></body></html>"
+        )
+
+    def test_html_parsers_for_lectures_detail_stat_and_schedule(self) -> None:
+        html = self._build_table_html(7200, 3)
+        items, fields = parse_lecture_table_html(
+            html, "humanities", "https://jwxk.ucas.ac.cn/subject/humanityLecture", page_num=1
+        )
+        self.assertEqual(len(items), 3)
+        self.assertEqual(fields.get("pageNum"), "1")
+        self.assertEqual(items[0].status_kind, "open")
+        self.assertEqual(items[1].status_kind, "upcoming")
+        self.assertEqual(items[1].reserve_start, "2026-12-31 00:00")
+        self.assertEqual(items[2].status_kind, "exempt")
+
+        detail_html = (
+            '<div id="existsfiles"><table>'
+            "<tr><th>讲座名称：</th><td>少年牛顿的世界</td></tr>"
+            "<tr><th>主会场地点：</th><td>雁栖湖 教一楼101</td></tr>"
+            "<tr><th>讲座介绍：</th><td>精彩内容介绍</td></tr>"
+            "</table></div>"
+        )
+        detail = parse_lecture_detail_html(detail_html)
+        self.assertEqual(detail["讲座名称"], "少年牛顿的世界")
+        self.assertEqual(detail["讲座介绍"], "精彩内容介绍")
+
+        stat = parse_student_stat_html("<div>统计信息：累计听讲座 16 次，其中有效 15 次</div>")
+        self.assertEqual(stat, "累计听讲座 16 次，其中有效 15 次")
+
+        selected_html = (
+            '<table class="table"><thead><tr>'
+            "<th>序号</th><th>课程编码</th><th>课程名称</th><th>学分</th>"
+            "<th>必修</th><th>课程类别</th><th>中期退课结果</th><th>学期</th>"
+            "</tr></thead><tbody>"
+            '<tr><td>1</td><td>B1</td><td><a href="/course/coursetime/312906">数学物理方法</a></td>'
+            "<td>4</td><td>是</td><td>专业</td><td></td><td>2026—2027学年(秋)第一学期</td></tr>"
+            '<tr><td>2</td><td>B2</td><td><a href="/course/coursetime/999999">已退课程</a></td>'
+            "<td>2</td><td>否</td><td>选修</td><td>退课成功</td><td>2026—2027学年(秋)第一学期</td></tr>"
+            "</tbody></table>"
+        )
+        courses = parse_selected_courses_html(selected_html)
+        self.assertEqual(len(courses), 1)
+        self.assertEqual(courses[0]["name"], "数学物理方法")
+
+        ct_html = (
+            "<table>"
+            "<tr><th>上课时间</th><td>星期一： 第3、4节。</td></tr>"
+            "<tr><th>上课地点</th><td>教三楼307</td></tr>"
+            "<tr><th>上课周次</th><td>1、2、3、4、5</td></tr>"
+            "</table>"
+        )
+        slots = parse_coursetime_html(ct_html, "312906", "数学物理方法")
+        self.assertEqual(len(slots), 1)
+        self.assertEqual(slots[0].weekday, 1)
+        self.assertEqual(slots[0].periods, [3, 4])
+
+    def test_cookie_domain_isolation_and_expiry_detection(self) -> None:
+        self.assertFalse(is_jwxk_response_valid("https://jwxk.ucas.ac.cn/redirect", 200, "ok"))
+        self.assertFalse(
+            is_jwxk_response_valid(
+                "https://jwxk.ucas.ac.cn/subject/lecture", 200, "你的会话已失效，请重新登录"
+            )
+        )
+        self.assertTrue(
+            is_jwxk_response_valid("https://jwxk.ucas.ac.cn/subject/lecture", 200, "<table></table>")
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ck_path = Path(tmp) / "cookies.json"
+            ck_path.write_text(
+                '[{"name":"JSESSIONID","value":"sep_val","domain":"sep.ucas.ac.cn","path":"/","expires":-1},'
+                '{"name":"JSESSIONID","value":"jwxk_val","domain":"jwxk.ucas.ac.cn","path":"/","expires":-1}]',
+                encoding="utf-8",
+            )
+            sess = requests.Session()
+            count = load_cookies_into_session(sess, ck_path)
+            self.assertEqual(count, 2)
+
+            client = JwxkHttpClient(cookies_path=ck_path)
+            cloned = client.clone()
+            # 两个不同域名的同名 JSESSIONID 不冲突且都完整保留
+            domains = {c.domain: c.value for c in cloned.session.cookies if c.name == "JSESSIONID"}
+            self.assertEqual(domains["sep.ucas.ac.cn"], "sep_val")
+            self.assertEqual(domains["jwxk.ucas.ac.cn"], "jwxk_val")
+
+    def test_http_incremental_early_stop_and_fallback_error(self) -> None:
+        page1_html = self._build_table_html(8000, 15)
+        page2_html = self._build_table_html(7000, 15)
+
+        fake_session = MagicMock(spec=requests.Session)
+        resp1 = MagicMock(url="https://jwxk.ucas.ac.cn/subject/humanityLecture", status_code=200, text=page1_html, apparent_encoding="utf-8", encoding="utf-8")
+        resp2 = MagicMock(url="https://jwxk.ucas.ac.cn/subject/humanityLecture", status_code=200, text=page2_html, apparent_encoding="utf-8", encoding="utf-8")
+        fake_session.get.return_value = resp1
+        fake_session.post.return_value = resp2
+
+        client = JwxkHttpClient(session=fake_session)
+        # 情况 1：第 1 页末尾 3 条已在本地缓存中 -> 增量模式早停，不请求第 2 页
+        known = {f"humanities:{lid}" for lid in range(8012, 8015)}
+        items, pages_used = client.fetch_category_lectures(
+            "humanities",
+            "https://jwxk.ucas.ac.cn/subject/humanityLecture",
+            max_pages=3,
+            known_uids=known,
+            incremental=True,
+        )
+        self.assertEqual(pages_used, 1)
+        self.assertEqual(len(items), 15)
+        fake_session.post.assert_not_called()
+
+        # 情况 2：全量模式 -> 继续翻页拉取第 2 页
+        items_full, pages_full = client.fetch_category_lectures(
+            "humanities",
+            "https://jwxk.ucas.ac.cn/subject/humanityLecture",
+            max_pages=2,
+            known_uids=known,
+            incremental=False,
+        )
+        self.assertEqual(pages_full, 2)
+        self.assertEqual(len(items_full), 30)
+        fake_session.post.assert_called_once()
+
+        # 情况 3：会话过期跳转到 /redirect -> 抛出 JwxkSessionExpiredError 触发 Edge 兜底
+        expired_session = MagicMock(spec=requests.Session)
+        expired_session.get.return_value = MagicMock(
+            url="https://jwxk.ucas.ac.cn/redirect", status_code=200, text="你的会话已失效"
+        )
+        exp_client = JwxkHttpClient(session=expired_session)
+        with self.assertRaises(JwxkSessionExpiredError):
+            exp_client.fetch_category_lectures(
+                "humanities", "https://jwxk.ucas.ac.cn/subject/humanityLecture"
+            )
+
+    def test_incremental_merge_and_detail_cache_ttl(self) -> None:
+        def _mk(lid: str, status: str = "upcoming", text: str = "待开放") -> LectureItem:
+            return LectureItem(
+                lecture_id=lid,
+                category="humanities",
+                topic="明德讲堂",
+                title=f"讲座{lid}",
+                hours="2",
+                location="玉泉路",
+                lecture_time="2026-12-31 15:00-17:00",
+                audience="全校学生",
+                speaker="主讲",
+                department="人文学院",
+                status_kind=status,
+                status_text=text,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = LectureStateStore(path=Path(tmp) / "lectures_state.json")
+            # 首次全量缓存 3 场
+            snap1, new1 = store.merge_fresh_lectures(
+                [_mk("101"), _mk("102"), _mk("103")],
+                humanities_stat="累计听讲座 16 次，其中有效 15 次",
+                incremental=False,
+                refreshed_categories={"humanities"},
+                stats_refreshed=True,
+            )
+            self.assertEqual(new1, 0)
+            self.assertFalse(store.stats_need_refresh(snap1))
+
+            # 增量刷新只拉回 1 页（包含新增 104 + 状态已变的 101），旧的 102/103 应被完整保留！
+            snap2, new2 = store.merge_fresh_lectures(
+                [_mk("104", "open", "可报名"), _mk("101", "open", "可报名")],
+                incremental=True,
+                refreshed_categories={"humanities"},
+            )
+            self.assertEqual(new2, 1)
+            self.assertEqual([x.lecture_id for x in snap2.lectures], ["104", "101", "102", "103"])
+            self.assertTrue(snap2.lectures[0].is_new)
+            self.assertEqual(snap2.lectures[1].status_kind, "open")
+
+            # 详情缓存命中与过期验证
+            store.save_cached_detail("humanities:104", {"讲座名称": "讲座104", "讲座介绍": "详情正文"})
+            cached = store.get_cached_detail("humanities:104")
+            self.assertEqual(cached, {"讲座名称": "讲座104", "讲座介绍": "详情正文"})
+
+            # 模拟 25 小时前写入的详情缓存 -> 判定过期返回 None
+            snap_old = store.load()
+            snap_old.detail_cache["humanities:104"]["fetched_at"] = (
+                datetime.now() - timedelta(hours=25)
+            ).strftime("%Y-%m-%d %H:%M:%S")
+            store.save(snap_old)
+            self.assertIsNone(store.get_cached_detail("humanities:104"))
 
 
 if __name__ == "__main__":

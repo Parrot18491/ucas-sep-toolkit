@@ -335,13 +335,19 @@ class LectureStateSnapshot:
     seen_ids: list[str] = field(default_factory=list)
     lectures: list[LectureItem] = field(default_factory=list)
     scheduled: list[ScheduledReservation] = field(default_factory=list)
+    detail_cache: dict[str, dict[str, Any]] = field(default_factory=dict)
     frontier_stat: str = ""
     humanities_stat: str = ""
+    stats_fetched_at: str = ""
     last_refresh: str = ""
 
 
 class LectureStateStore:
-    """持久化讲座历史快照（用于标记新讲座）与到点预约计划队列。"""
+    """持久化讲座历史快照（支持增量早停合并、详情缓存与定时预约队列）。"""
+
+    DETAIL_TTL_SECONDS = 24 * 3600
+    STATS_TTL_SECONDS = 6 * 3600
+    MAX_ITEMS_PER_CATEGORY = 150
 
     def __init__(self, path: Path | None = None):
         self.path = Path(path) if path else LECTURE_STATE_PATH
@@ -365,12 +371,17 @@ class LectureStateStore:
                 if isinstance(x, dict)
             ]
             seen_ids = [str(x) for x in (raw.get("seen_ids") or []) if x]
+            detail_cache = raw.get("detail_cache")
+            if not isinstance(detail_cache, dict):
+                detail_cache = {}
             return LectureStateSnapshot(
                 seen_ids=seen_ids,
                 lectures=lectures,
                 scheduled=scheduled,
+                detail_cache=detail_cache,
                 frontier_stat=str(raw.get("frontier_stat", "")),
                 humanities_stat=str(raw.get("humanities_stat", "")),
+                stats_fetched_at=str(raw.get("stats_fetched_at", "")),
                 last_refresh=str(raw.get("last_refresh", "")),
             )
         except Exception:
@@ -382,28 +393,93 @@ class LectureStateStore:
             "seen_ids": snapshot.seen_ids,
             "lectures": [x.to_dict() for x in snapshot.lectures],
             "scheduled": [x.to_dict() for x in snapshot.scheduled],
+            "detail_cache": snapshot.detail_cache,
             "frontier_stat": snapshot.frontier_stat,
             "humanities_stat": snapshot.humanities_stat,
+            "stats_fetched_at": snapshot.stats_fetched_at,
             "last_refresh": snapshot.last_refresh,
         }
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(self.path)
 
+    def stats_need_refresh(self, snapshot: LectureStateSnapshot | None = None) -> bool:
+        """判断有效听讲统计是否需要重新抓取（为空或超过 6 小时）。"""
+        snap = snapshot or self.load()
+        if not snap.frontier_stat and not snap.humanities_stat:
+            return True
+        if not snap.stats_fetched_at:
+            return True
+        dt = parse_trigger_datetime(snap.stats_fetched_at)
+        if dt is None:
+            return True
+        return (datetime.now() - dt).total_seconds() >= self.STATS_TTL_SECONDS
+
+    def get_cached_detail(
+        self,
+        uid: str,
+        max_age_seconds: int | None = None,
+    ) -> dict[str, str] | None:
+        """读取未过期的本地讲座详情缓存，命中时实现 0ms 秒开。"""
+        snap = self.load()
+        entry = snap.detail_cache.get(uid)
+        if not isinstance(entry, dict):
+            return None
+        fields = entry.get("fields")
+        if not isinstance(fields, dict) or not fields:
+            return None
+        fetched_at = parse_trigger_datetime(str(entry.get("fetched_at", "")))
+        ttl = self.DETAIL_TTL_SECONDS if max_age_seconds is None else max_age_seconds
+        if fetched_at is None or (datetime.now() - fetched_at).total_seconds() > ttl:
+            return None
+        return {str(k): str(v) for k, v in fields.items()}
+
+    def save_cached_detail(self, uid: str, detail: dict[str, str]) -> None:
+        """将单场讲座详情写入本地缓存（自动裁剪超量旧缓存）。"""
+        if not uid or not detail:
+            return
+        snap = self.load()
+        snap.detail_cache[uid] = {
+            "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "fields": {str(k): str(v) for k, v in detail.items()},
+        }
+        # 控制缓存体积，保留最新 200 条详情
+        if len(snap.detail_cache) > 200:
+            ordered = sorted(
+                snap.detail_cache.items(),
+                key=lambda kv: str((kv[1] or {}).get("fetched_at", "")),
+                reverse=True,
+            )
+            snap.detail_cache = dict(ordered[:200])
+        self.save(snap)
+
     def merge_fresh_lectures(
         self,
         fresh: list[LectureItem],
         frontier_stat: str = "",
         humanities_stat: str = "",
+        incremental: bool = False,
+        refreshed_categories: set[str] | None = None,
+        stats_refreshed: bool = False,
     ) -> tuple[LectureStateSnapshot, int]:
         """
-        将最新抓取到的讲座与历史 seen_ids 比对，标记 is_new（首次拉取不全部标新），并持久化。
+        将最新抓取到的讲座与历史缓存合并：
+        - 首次拉取（seen_ids 为空）建立基线，不全部标新；
+        - incremental=True 时，新拉到的头部页置前并覆盖最新状态，同时保留本地缓存中更早的讲座不丢失；
+        - incremental=False（全量刷新）时，用最新抓取结果完整替换本次刷新的类别。
         """
         prev = self.load()
         prev_seen = set(prev.seen_ids)
         has_baseline = len(prev_seen) > 0
+        touched_cats = (
+            set(refreshed_categories)
+            if refreshed_categories is not None
+            else {x.category for x in fresh}
+        )
 
         new_count = 0
+        fresh_by_cat: dict[str, list[LectureItem]] = {}
+        fresh_uids: set[str] = set()
         for item in fresh:
             if has_baseline and item.uid not in prev_seen:
                 item.is_new = True
@@ -411,14 +487,38 @@ class LectureStateStore:
             else:
                 item.is_new = False
             prev_seen.add(item.uid)
+            fresh_uids.add(item.uid)
+            fresh_by_cat.setdefault(item.category, []).append(item)
 
+        merged: list[LectureItem] = []
+        # 1. 先放入本次刷新到的类别数据
+        for cat in ("humanities", "frontier"):
+            if cat not in touched_cats:
+                continue
+            cat_list = list(fresh_by_cat.get(cat, []))
+            if incremental:
+                for old_item in prev.lectures:
+                    if old_item.category == cat and old_item.uid not in fresh_uids:
+                        old_copy = LectureItem.from_dict(old_item.to_dict())
+                        old_copy.is_new = False
+                        cat_list.append(old_copy)
+            merged.extend(cat_list[: self.MAX_ITEMS_PER_CATEGORY])
+
+        # 2. 保留本次未刷新的其他类别缓存
+        for old_item in prev.lectures:
+            if old_item.category not in touched_cats:
+                merged.append(old_item)
+
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         updated = LectureStateSnapshot(
             seen_ids=sorted(prev_seen),
-            lectures=fresh,
+            lectures=merged,
             scheduled=prev.scheduled,
+            detail_cache=prev.detail_cache,
             frontier_stat=frontier_stat or prev.frontier_stat,
             humanities_stat=humanities_stat or prev.humanities_stat,
-            last_refresh=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            stats_fetched_at=now_str if (stats_refreshed or frontier_stat or humanities_stat) else prev.stats_fetched_at,
+            last_refresh=now_str,
         )
         self.save(updated)
         return updated, new_count
