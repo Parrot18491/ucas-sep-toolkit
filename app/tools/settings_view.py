@@ -8,7 +8,7 @@ from tkinter import filedialog, messagebox
 
 from ..config import BROWSER_PROFILE_DIR
 from ..core.session import BrowserSessionManager
-from ..theme import FONTS, THEME_ORDER, THEMES, ThemePalette
+from ..theme import DARK_THEMES, FONTS, LIGHT_THEMES, THEMES, ThemePalette
 from ..ui.widgets import Card, FlatButton
 from .base import BaseTool, ToolContext, ToolPanel
 
@@ -27,56 +27,74 @@ class SettingsPanel(ToolPanel):
         self._labels_secondary: list[tk.Label] = []
         self._theme_cards: dict[str, tuple[tk.Frame, tk.Frame, tk.Label, tk.Label]] = {}
 
-        # 1. 护眼纸面主题
+        # 1. 护眼主题（浅色 5 套 + 深色 4 套）
         theme_card = Card(
             self,
             p,
-            title="护眼纸面配色（6 套）",
-            subtitle="对齐 Paper Minimalist 护眼色板：暖米白 / 豆沙绿 / 雾霭蓝 / 藕荷粉 / 烟霞紫 / 暖炭黑。",
+            title="护眼主题配色",
+            subtitle="浅色纸面（5 套）与桌面深色（4 套），点击即刻生效并自动保存。",
         )
         theme_card.pack(fill="x", pady=(0, 16))
         self._cards.append(theme_card)
 
-        swatch_row = tk.Frame(theme_card.body, bg=p.surface)
-        swatch_row.pack(fill="x")
-        self._surface_frames.append(swatch_row)
-
-        for key in THEME_ORDER:
-            tp = THEMES[key]
-            box = tk.Frame(
-                swatch_row,
+        for idx_g, (group_title, keys) in enumerate(
+            (("浅色纸面", LIGHT_THEMES), ("桌面深色", DARK_THEMES))
+        ):
+            grp_lbl = tk.Label(
+                theme_card.body,
+                text=group_title,
+                font=FONTS["small"],
+                fg=p.ink_secondary,
                 bg=p.surface,
-                highlightthickness=1,
-                highlightbackground=p.border,
-                cursor="hand2",
+                anchor="w",
             )
-            box.pack(side="left", padx=(0, 12), pady=2)
+            grp_lbl.pack(fill="x", pady=(0 if idx_g == 0 else 12, 6))
+            self._labels_secondary.append(grp_lbl)
 
-            inner = tk.Frame(box, bg=p.surface, cursor="hand2")
-            inner.pack(padx=12, pady=10)
+            swatch_row = tk.Frame(theme_card.body, bg=p.surface)
+            swatch_row.pack(fill="x")
+            self._surface_frames.append(swatch_row)
 
-            color_chip = tk.Frame(
-                inner,
-                width=42,
-                height=22,
-                bg=tp.swatch,
-                highlightthickness=1,
-                highlightbackground=tp.border_strong,
-                cursor="hand2",
-            )
-            color_chip.pack_propagate(False)
-            color_chip.pack(pady=(0, 6))
+            for key in keys:
+                tp = THEMES[key]
+                box = tk.Frame(
+                    swatch_row,
+                    bg=p.surface,
+                    highlightthickness=1,
+                    highlightbackground=p.border,
+                    cursor="hand2",
+                )
+                box.pack(side="left", padx=(0, 10), pady=2)
 
-            name_lbl = tk.Label(inner, text=tp.label, font=FONTS["small"], fg=p.ink, bg=p.surface, cursor="hand2")
-            name_lbl.pack()
+                inner = tk.Frame(box, bg=p.surface, cursor="hand2")
+                inner.pack(padx=12, pady=9)
 
-            state_lbl = tk.Label(inner, text="", font=FONTS["caption"], fg=p.accent, bg=p.surface, cursor="hand2")
-            state_lbl.pack(pady=(2, 0))
+                color_chip = tk.Frame(
+                    inner,
+                    width=52,
+                    height=24,
+                    bg=tp.bg,
+                    highlightthickness=1,
+                    highlightbackground=tp.border_strong,
+                    cursor="hand2",
+                )
+                color_chip.pack_propagate(False)
+                color_chip.pack(pady=(0, 6))
 
-            for widget in (box, inner, color_chip, name_lbl, state_lbl):
-                widget.bind("<ButtonRelease-1>", lambda _e, k=key: self._select_theme(k))
+                # 色卡底部放一条细强调色条，方便区分不同深色/浅色主题的调性
+                accent_strip = tk.Frame(color_chip, height=4, bg=tp.accent, cursor="hand2")
+                accent_strip.pack(side="bottom", fill="x")
 
-            self._theme_cards[key] = (box, inner, name_lbl, state_lbl)
+                name_lbl = tk.Label(inner, text=tp.label, font=FONTS["small"], fg=p.ink, bg=p.surface, cursor="hand2")
+                name_lbl.pack()
+
+                state_lbl = tk.Label(inner, text="", font=FONTS["caption"], fg=p.accent, bg=p.surface, cursor="hand2")
+                state_lbl.pack(pady=(2, 0))
+
+                for widget in (box, inner, color_chip, accent_strip, name_lbl, state_lbl):
+                    widget.bind("<ButtonRelease-1>", lambda _e, k=key: self._select_theme(k))
+
+                self._theme_cards[key] = (box, inner, name_lbl, state_lbl)
 
         # 2. 浏览器与会话策略
         browser_card = Card(

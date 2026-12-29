@@ -10,7 +10,15 @@ from typing import Callable
 from ..config import APP_EN_NAME, APP_NAME, APP_SUBTITLE, APP_VERSION, SEP_CARD_URL
 from ..core.runner import TaskEvent, TaskHandle, TaskRunner
 from ..storage import SettingsStore
-from ..theme import FONTS, THEME_ORDER, THEMES, ThemeManager, ThemePalette
+from ..theme import (
+    DARK_THEMES,
+    FONTS,
+    LIGHT_THEMES,
+    THEME_ORDER,
+    THEMES,
+    ThemeManager,
+    ThemePalette,
+)
 from ..tools.base import BaseTool, ToolContext, ToolPanel
 from ..tools.registry import ToolRegistry, build_default_registry
 from .widgets import FlatButton, LogDrawer, ScrollableFrame, StatusPill
@@ -255,32 +263,61 @@ class SepToolkitApp:
             self._nav_items[sys_tool.tool_id] = item
 
         self._swatch_bar = tk.Frame(self._sidebar_bottom, bg=p.sidebar_bg)
-        self._swatch_bar.pack(fill="x", padx=14, pady=(4, 16))
+        self._swatch_bar.pack(fill="x", padx=14, pady=(4, 14))
+        self._swatch_rows: list[tk.Frame] = []
+        self._swatch_row_labels: list[tk.Label] = []
 
         self._swatch_label = tk.Label(
             self._swatch_bar,
-            text="色纸",
+            text=f"主题 · {p.label}",
             font=FONTS["caption"],
             fg=p.ink_muted,
             bg=p.sidebar_bg,
+            anchor="w",
         )
-        self._swatch_label.pack(side="left", padx=(0, 8))
+        self._swatch_label.pack(fill="x", pady=(0, 6))
 
-        for key in THEME_ORDER:
-            tp = THEMES[key]
-            dot = tk.Frame(
-                self._swatch_bar,
-                width=16,
-                height=16,
-                bg=tp.swatch,
-                highlightthickness=1,
-                highlightbackground=tp.border_strong,
-                cursor="hand2",
+        for group_label, keys in (("浅色", LIGHT_THEMES), ("深色", DARK_THEMES)):
+            srow = tk.Frame(self._swatch_bar, bg=p.sidebar_bg)
+            srow.pack(fill="x", pady=2)
+            self._swatch_rows.append(srow)
+
+            glbl = tk.Label(
+                srow,
+                text=group_label,
+                font=FONTS["caption"],
+                fg=p.ink_muted,
+                bg=p.sidebar_bg,
+                width=4,
+                anchor="w",
             )
-            dot.pack_propagate(False)
-            dot.pack(side="left", padx=(0, 6))
-            dot.bind("<ButtonRelease-1>", lambda _e, k=key: self._quick_switch_theme(k))
-            self._swatch_dots[key] = dot
+            glbl.pack(side="left", padx=(0, 4))
+            self._swatch_row_labels.append(glbl)
+
+            for key in keys:
+                tp = THEMES[key]
+                dot = tk.Frame(
+                    srow,
+                    width=16,
+                    height=16,
+                    bg=tp.swatch,
+                    highlightthickness=1,
+                    highlightbackground=tp.border_strong,
+                    cursor="hand2",
+                )
+                dot.pack_propagate(False)
+                dot.pack(side="left", padx=(0, 6))
+                # 深色色点中心加一个小亮色点，一眼区分四种深色风格
+                if tp.is_dark:
+                    inner_dot = tk.Frame(dot, width=6, height=6, bg=tp.accent, cursor="hand2")
+                    inner_dot.place(relx=0.5, rely=0.5, anchor="center")
+                    inner_dot.bind("<ButtonRelease-1>", lambda _e, k=key: self._quick_switch_theme(k))
+                    inner_dot.bind("<Enter>", lambda _e, lbl=tp.label: self._swatch_label.configure(text=f"主题 · {lbl}"))
+                    inner_dot.bind("<Leave>", lambda _e: self._swatch_label.configure(text=f"主题 · {self.theme_manager.palette.label}"))
+                dot.bind("<ButtonRelease-1>", lambda _e, k=key: self._quick_switch_theme(k))
+                dot.bind("<Enter>", lambda _e, lbl=tp.label: self._swatch_label.configure(text=f"主题 · {lbl}"))
+                dot.bind("<Leave>", lambda _e: self._swatch_label.configure(text=f"主题 · {self.theme_manager.palette.label}"))
+                self._swatch_dots[key] = dot
 
         # 右侧主体区域
         self._right_area = tk.Frame(self._main_container, bg=p.bg)
@@ -463,7 +500,11 @@ class SepToolkitApp:
         self._sidebar_bottom.configure(bg=p.sidebar_bg)
         self._sidebar_bottom_line.configure(bg=p.border)
         self._swatch_bar.configure(bg=p.sidebar_bg)
-        self._swatch_label.configure(fg=p.ink_muted, bg=p.sidebar_bg)
+        self._swatch_label.configure(text=f"主题 · {p.label}", fg=p.ink_muted, bg=p.sidebar_bg)
+        for srow in self._swatch_rows:
+            srow.configure(bg=p.sidebar_bg)
+        for glbl in self._swatch_row_labels:
+            glbl.configure(fg=p.ink_muted, bg=p.sidebar_bg)
         for key, dot in self._swatch_dots.items():
             active = key == p.key
             dot.configure(
