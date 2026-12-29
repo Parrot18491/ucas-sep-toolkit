@@ -639,4 +639,4 @@ class LectureDriver:
                 break
             if not self.session.all_pages():
                 break
-            time.sleep(0.5)
+            self.session.pump_events(500)

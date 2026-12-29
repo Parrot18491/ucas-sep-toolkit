@@ -9,7 +9,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from playwright.sync_api import BrowserContext, Page, Playwright, sync_playwright
 
@@ -204,6 +204,20 @@ class BrowserSessionManager:
         ctx = self.start(headless=self._headless)
         return ctx.new_page()
 
+    def pump_events(self, ms: int = 500) -> None:
+        """
+        驱动 Playwright sync_api 事件循环（替代纯 time.sleep）：
+        确保 page.url、新开标签页及浏览器关闭事件实时同步，避免缓存属性停滞。
+        """
+        alive = self.all_pages()
+        if alive:
+            try:
+                alive[0].wait_for_timeout(ms)
+                return
+            except Exception:
+                pass
+        time.sleep(max(0.05, ms / 1000.0))
+
     def wait_for_user_login(
         self,
         title: str,
@@ -228,7 +242,7 @@ class BrowserSessionManager:
                     raise
                 except Exception:
                     pass
-                time.sleep(0.5)
+                self.pump_events(500)
             return False
         finally:
             self.on_login_needed("", "")
@@ -255,7 +269,7 @@ class BrowserSessionManager:
             tick += 1
             if tick % 3 == 0:
                 self.save_cookies()
-            time.sleep(0.6)
+            self.pump_events(600)
         self.close()
 
     def close_context_only(self) -> None:
@@ -301,18 +315,17 @@ class BrowserSessionManager:
 
 
 def is_sep_authenticated_url(url: str) -> bool:
-    """判断 URL 是否已处于 SEP 登录后页面（而非登录页或跳转页）。"""
+    """判断 URL 是否已处于 SEP 登录后页面（按路径判断，避免附带查询串误判）。"""
     u = (url or "").strip()
     if "sep.ucas.ac.cn" not in u:
         return False
-    lower = u.lower()
-    if "loginfrom=" in lower or "/login" in lower or "/slogin" in lower:
-        return False
-    stripped = u.split("#", 1)[0].split("?", 1)[0].rstrip("/")
-    if stripped in ("https://sep.ucas.ac.cn", "http://sep.ucas.ac.cn"):
+    parsed = urlparse(u)
+    path = (parsed.path or "").strip()
+    lower_path = path.lower()
+    if not path or path == "/" or "/login" in lower_path or "/slogin" in lower_path:
         return False
     return any(
-        marker in u
+        marker in path
         for marker in ("/sepCard/", "/appStore", "/portal/", "/index", "/home")
     )
 
@@ -392,10 +405,17 @@ class SepClient:
         try:
             if page.is_closed():
                 return False
-            url = page.url or ""
+            # 直接通过页面 JS 读取实时 URL（同步驱动 Playwright 事件循环，不依赖可能滞后的 page.url 缓存）
+            try:
+                url = str(page.evaluate("() => window.location.href") or "")
+            except Exception:
+                url = page.url or ""
             if "sep.ucas.ac.cn" not in url:
                 return False
-            if "loginFrom=" in url or "/login" in url.lower():
+            parsed = urlparse(url)
+            path = (parsed.path or "").strip()
+            lower_path = path.lower()
+            if not path or path == "/" or "/login" in lower_path or "/slogin" in lower_path:
                 return False
             # 仍在登录表单页（存在可见密码输入框）则判定未登录
             pwd_loc = page.locator('input[type="password"]:visible')

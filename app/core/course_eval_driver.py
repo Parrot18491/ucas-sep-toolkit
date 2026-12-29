@@ -730,12 +730,13 @@ class CourseEvalDriver:
         filled_count = 0
         while True:
             self.handle.check_cancelled()
+            self.session.pump_events(120)
             alive = [p for p in ctx.pages if not p.is_closed()]
             if not alive:
                 break
 
             try:
-                cmd = cmd_queue.get(timeout=0.3)
+                cmd = cmd_queue.get(timeout=0.2)
             except queue.Empty:
                 continue
 
