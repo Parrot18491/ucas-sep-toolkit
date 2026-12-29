@@ -255,16 +255,16 @@ class SepToolkitApp:
             self._nav_items[sys_tool.tool_id] = item
 
         self._swatch_bar = tk.Frame(self._sidebar_bottom, bg=p.sidebar_bg)
-        self._swatch_bar.pack(fill="x", padx=18, pady=(4, 16))
+        self._swatch_bar.pack(fill="x", padx=14, pady=(4, 16))
 
         self._swatch_label = tk.Label(
             self._swatch_bar,
-            text="护眼色纸",
+            text="色纸",
             font=FONTS["caption"],
             fg=p.ink_muted,
             bg=p.sidebar_bg,
         )
-        self._swatch_label.pack(side="left", padx=(0, 10))
+        self._swatch_label.pack(side="left", padx=(0, 8))
 
         for key in THEME_ORDER:
             tp = THEMES[key]
@@ -278,7 +278,7 @@ class SepToolkitApp:
                 cursor="hand2",
             )
             dot.pack_propagate(False)
-            dot.pack(side="left", padx=(0, 7))
+            dot.pack(side="left", padx=(0, 6))
             dot.bind("<ButtonRelease-1>", lambda _e, k=key: self._quick_switch_theme(k))
             self._swatch_dots[key] = dot
 

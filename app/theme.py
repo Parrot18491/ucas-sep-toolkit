@@ -1,4 +1,4 @@
-"""护眼低饱和极简配色与排版体系。"""
+"""护眼低饱和极简配色与排版体系（对齐 design-system/palette-tokens.json 全 6 套纸面配色）。"""
 
 from __future__ import annotations
 
@@ -38,25 +38,25 @@ THEMES: dict[str, ThemePalette] = {
     "cream": ThemePalette(
         key="cream",
         label="暖米白",
-        swatch="#EFE9DC",
+        swatch="#EBE5D8",
         bg="#F5F2EA",
         sidebar_bg="#EFECE3",
         surface="#FCFBF7",
-        surface_subtle="#ECE7DB",
-        surface_active="#E5DFD0",
-        ink="#23221E",
-        ink_secondary="#6B675E",
-        ink_muted="#999489",
+        surface_subtle="#EDE9DF",
+        surface_active="#EBE5D8",
+        ink="#1F1E1B",
+        ink_secondary="#6E6A61",
+        ink_muted="#9C978C",
         border="#E2DDD1",
         border_strong="#CFC8B8",
         accent="#4D735B",
         accent_hover="#3F614C",
-        accent_fg="#FAF9F5",
-        success="#426D52",
+        accent_fg="#FCFBF7",
+        success="#4D735B",
         success_bg="#E4EFE8",
         warn="#946B38",
         warn_bg="#F3EAD9",
-        danger="#9B5651",
+        danger="#9B5B56",
         danger_bg="#F3E4E2",
         log_bg="#F7F5EE",
         is_dark=False,
@@ -68,21 +68,21 @@ THEMES: dict[str, ThemePalette] = {
         bg="#EBF1E9",
         sidebar_bg="#E3EBE0",
         surface="#F6F9F5",
-        surface_subtle="#DFE8DC",
-        surface_active="#D5E1D1",
-        ink="#1D241E",
-        ink_secondary="#5B695D",
-        ink_muted="#8A988C",
-        border="#D3DFD0",
-        border_strong="#BCCBB8",
+        surface_subtle="#E2EAE0",
+        surface_active="#DCE6D8",
+        ink="#1C231D",
+        ink_secondary="#5D6B5F",
+        ink_muted="#8C9A8E",
+        border="#D4DFD1",
+        border_strong="#B8C8B4",
         accent="#3E6B4F",
         accent_hover="#325840",
-        accent_fg="#F6FAF7",
-        success="#366648",
+        accent_fg="#F6F9F5",
+        success="#3E6B4F",
         success_bg="#DCECE1",
         warn="#8E6939",
         warn_bg="#F0E9D8",
-        danger="#995854",
+        danger="#995B57",
         danger_bg="#F1E2E1",
         log_bg="#EFF4ED",
         is_dark=False,
@@ -94,54 +94,118 @@ THEMES: dict[str, ThemePalette] = {
         bg="#EBF0F4",
         sidebar_bg="#E2E9EF",
         surface="#F7F9FB",
-        surface_subtle="#DFE7EE",
-        surface_active="#D4DFEA",
+        surface_subtle="#E2E9EF",
+        surface_active="#DCE5EC",
         ink="#1B2229",
-        ink_secondary="#5D6B78",
-        ink_muted="#8B98A4",
+        ink_secondary="#5E6C79",
+        ink_muted="#8D9AA6",
         border="#D4DEE6",
-        border_strong="#BCCAD6",
-        accent="#42687C",
-        accent_hover="#355668",
-        accent_fg="#F7FAFC",
-        success="#3F6E5F",
+        border_strong="#BAC9D6",
+        accent="#467063",
+        accent_hover="#395D52",
+        accent_fg="#F7F9FB",
+        success="#467063",
         success_bg="#DCEBE6",
         warn="#906B3E",
         warn_bg="#F1EADA",
-        danger="#9A5959",
+        danger="#9A5C5C",
         danger_bg="#F1E3E3",
         log_bg="#EFF3F7",
+        is_dark=False,
+    ),
+    "blush": ThemePalette(
+        key="blush",
+        label="藕荷粉",
+        swatch="#EAE0DC",
+        bg="#F5EEEC",
+        sidebar_bg="#EEE5E2",
+        surface="#FCF9F8",
+        surface_subtle="#EEE5E2",
+        surface_active="#EAE0DC",
+        ink="#261F1E",
+        ink_secondary="#746664",
+        ink_muted="#A29492",
+        border="#E4D9D5",
+        border_strong="#CEBEB9",
+        accent="#4F725E",
+        accent_hover="#41604E",
+        accent_fg="#FCF9F8",
+        success="#4F725E",
+        success_bg="#E4EEE8",
+        warn="#966C3C",
+        warn_bg="#F3E9DA",
+        danger="#9A5652",
+        danger_bg="#F3E2E1",
+        log_bg="#F7F2F0",
+        is_dark=False,
+    ),
+    "lilac": ThemePalette(
+        key="lilac",
+        label="烟霞紫",
+        swatch="#E3DFEC",
+        bg="#F0EEF5",
+        sidebar_bg="#E8E4F0",
+        surface="#F9F8FC",
+        surface_subtle="#E8E4F0",
+        surface_active="#E3DFEC",
+        ink="#211E28",
+        ink_secondary="#696475",
+        ink_muted="#9893A4",
+        border="#DDD8E7",
+        border_strong="#C5BDD4",
+        accent="#4C7261",
+        accent_hover="#3E5F50",
+        accent_fg="#F9F8FC",
+        success="#4C7261",
+        success_bg="#E1EEE8",
+        warn="#936B3F",
+        warn_bg="#F2E9DB",
+        danger="#9B5A60",
+        danger_bg="#F2E2E4",
+        log_bg="#F3F1F8",
         is_dark=False,
     ),
     "dark": ThemePalette(
         key="dark",
         label="暖炭黑",
-        swatch="#2B2925",
+        swatch="#282622",
         bg="#161513",
         sidebar_bg="#1B1A17",
-        surface="#201F1C",
-        surface_subtle="#292723",
-        surface_active="#32302B",
-        ink="#ECE8DF",
+        surface="#1E1D1A",
+        surface_subtle="#23211E",
+        surface_active="#282622",
+        ink="#EFECE4",
         ink_secondary="#A6A196",
-        ink_muted="#736F66",
-        border="#2F2D28",
-        border_strong="#44413B",
-        accent="#6F9A7E",
-        accent_hover="#80AA8F",
-        accent_fg="#141815",
+        ink_muted="#706C64",
+        border="#2E2C28",
+        border_strong="#46433D",
+        accent="#7FA88E",
+        accent_hover="#90B69E",
+        accent_fg="#161513",
         success="#7FA88E",
         success_bg="#212E26",
         warn="#C7A06A",
         warn_bg="#2F281E",
-        danger="#C78782",
+        danger="#C98B85",
         danger_bg="#312221",
         log_bg="#191815",
         is_dark=True,
     ),
 }
 
-THEME_ORDER = ["cream", "sage", "mist", "dark"]
+# 兼容 design-system/palette-tokens.json 中的 camelCase 主题键名
+THEME_ALIASES: dict[str, str] = {
+    "mistBlue": "mist",
+    "mist-blue": "mist",
+    "blushOat": "blush",
+    "blush-oat": "blush",
+    "duskLilac": "lilac",
+    "dusk-lilac": "lilac",
+    "darkInk": "dark",
+    "dark-ink": "dark",
+}
+
+THEME_ORDER = ["cream", "sage", "mist", "blush", "lilac", "dark"]
 
 FONT_FAMILY = "Microsoft YaHei UI"
 MONO_FAMILY = "Consolas"
@@ -159,11 +223,20 @@ FONTS = {
 }
 
 
+def resolve_theme_key(key: str) -> str | None:
+    if key in THEMES:
+        return key
+    mapped = THEME_ALIASES.get(key)
+    if mapped in THEMES:
+        return mapped
+    return None
+
+
 class ThemeManager:
     """管理当前护眼主题并在切换时通知所有订阅组件。"""
 
     def __init__(self, initial_key: str = "cream"):
-        self._key = initial_key if initial_key in THEMES else "cream"
+        self._key = resolve_theme_key(initial_key) or "cream"
         self._listeners: list[Callable[[ThemePalette], None]] = []
 
     @property
@@ -175,11 +248,12 @@ class ThemeManager:
         return THEMES[self._key]
 
     def set_theme(self, key: str) -> ThemePalette:
-        if key not in THEMES:
+        resolved = resolve_theme_key(key)
+        if resolved is None:
             return self.palette
-        if key == self._key:
+        if resolved == self._key:
             return self.palette
-        self._key = key
+        self._key = resolved
         palette = self.palette
         for cb in list(self._listeners):
             try:

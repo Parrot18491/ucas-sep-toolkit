@@ -31,8 +31,8 @@ class SettingsPanel(ToolPanel):
         theme_card = Card(
             self,
             p,
-            title="护眼纸面配色",
-            subtitle="低饱和度纸面与夜间炭黑配色，点击后立即全局生效并自动保存。",
+            title="护眼纸面配色（6 套）",
+            subtitle="对齐 Paper Minimalist 护眼色板：暖米白 / 豆沙绿 / 雾霭蓝 / 藕荷粉 / 烟霞紫 / 暖炭黑。",
         )
         theme_card.pack(fill="x", pady=(0, 16))
         self._cards.append(theme_card)
